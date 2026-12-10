@@ -1,0 +1,95 @@
+# Nimbus API on OKE with workload identity: no OCI keys, SMTP password or app secrets stored in the cluster.
+# The pod's service account is authorised in IAM; it pulls app secrets from OCI Vault at startup and sends
+# mail through the OCI Email HTTPS API.
+#
+# IAM policy (Identity → Policies, in the tenancy or the compartment):
+#   Allow any-user to use email-family in compartment <mail-compartment> where all {
+#     request.principal.type = 'workload', request.principal.namespace = 'nimbus',
+#     request.principal.service_account = 'nimbus-api', request.principal.cluster_id = '<oke-cluster-ocid>' }
+#   Allow any-user to read secret-bundles in compartment <vault-compartment> where all {
+#     request.principal.type = 'workload', request.principal.namespace = 'nimbus',
+#     request.principal.service_account = 'nimbus-api', request.principal.cluster_id = '<oke-cluster-ocid>' }
+# (Workload identity needs an OKE *enhanced* cluster.)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nimbus-api
+  namespace: nimbus
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nimbus-api
+  namespace: nimbus
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: nimbus-api } }
+  template:
+    metadata:
+      labels: { app: nimbus-api }
+    spec:
+      serviceAccountName: nimbus-api
+      containers:
+        - name: api
+          image: <region>.ocir.io/<tenancy-namespace>/nimbus-api:latest
+          ports: [{ containerPort: 4000 }]
+          env:
+            - { name: NODE_ENV, value: production }
+            - { name: OCI_AUTH, value: workload }
+            - { name: OCI_RESOURCE_PRINCIPAL_VERSION, value: "2.2" }
+            - { name: OCI_RESOURCE_PRINCIPAL_REGION, value: ap-mumbai-1 }
+            - { name: OCI_REGION, value: ap-mumbai-1 }
+            - { name: MAIL_TRANSPORT, value: oci-api }
+            - { name: MAIL_FROM, value: "Nimbus <info@playnimbuz.com>" }
+            - { name: OCI_EMAIL_COMPARTMENT_ID, value: <mail-compartment-ocid> }
+            - { name: OCI_EMAIL_ENDPOINT, value: https://cell0.submit.email.ap-mumbai-1.oci.oraclecloud.com }
+            # every secret comes from Vault (create one secret per value, paste the OCIDs here)
+            - name: OCI_VAULT_SECRETS
+              value: >-
+                {"DATABASE_URL":"ocid1.vaultsecret…","CLERK_SECRET_KEY":"ocid1.vaultsecret…",
+                "RAZORPAY_KEY_ID":"ocid1.vaultsecret…","RAZORPAY_KEY_SECRET":"ocid1.vaultsecret…",
+                "RAZORPAY_WEBHOOK_SECRET":"ocid1.vaultsecret…","STREAM_TOKEN_SECRET":"ocid1.vaultsecret…",
+                "INVENTORY_SECRET":"ocid1.vaultsecret…","TURNSTILE_SECRET_KEY":"ocid1.vaultsecret…",
+                "KAFKA_SASL_PASSWORD":"ocid1.vaultsecret…","METRICS_TOKEN":"ocid1.vaultsecret…","K8S_TOKEN":"ocid1.vaultsecret…"}
+            - { name: CORS_ORIGINS, value: https://playnimbuz.com }
+            - { name: SITE_URL, value: https://playnimbuz.com }
+          readinessProbe: { httpGet: { path: /health, port: 4000 }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /health, port: 4000 }, initialDelaySeconds: 30, periodSeconds: 30 }
+          resources:
+            requests: { cpu: 250m, memory: 384Mi }
+            limits: { memory: 768Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nimbus-api
+  namespace: nimbus
+spec:
+  selector: { app: nimbus-api }
+  ports: [{ port: 4000, targetPort: 4000 }]
+---
+# Grafana Alloy: scrapes nimbus-api:4000/metrics and ships to Grafana Cloud (config in deploy/grafana/config.alloy)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana-alloy
+  namespace: nimbus
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: grafana-alloy } }
+  template:
+    metadata:
+      labels: { app: grafana-alloy }
+    spec:
+      containers:
+        - name: alloy
+          image: grafana/alloy:latest
+          args: [run, /etc/alloy/config.alloy]
+          env:
+            - { name: NIMBUS_API, value: "nimbus-api.nimbus.svc:4000" }
+          envFrom:
+            - secretRef: { name: grafana-cloud } # METRICS_TOKEN, GRAFANA_PROM_URL, GRAFANA_PROM_USER, GRAFANA_CLOUD_TOKEN
+          volumeMounts: [{ name: config, mountPath: /etc/alloy }]
+      volumes:
+        - name: config
+          configMap: { name: grafana-alloy } # kubectl -n nimbus create configmap grafana-alloy --from-file=deploy/grafana/config.alloy

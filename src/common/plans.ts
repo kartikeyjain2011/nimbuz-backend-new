@@ -18,11 +18,16 @@ export const isMonths = (m: unknown): m is Months => typeof m === 'number' && m 
 /** Rupees charged per billing cycle. */
 export const cyclePrice = (plan: PlanId, months: Months) => Math.round(PLANS[plan].price * (1 - DURATIONS[months]) * months);
 
-const LIVE = new Set(['authenticated', 'active', 'pending']);
+/** Statuses that never grant play, even inside a cycle: unpaid (created/authenticated) or failed renewals (halted). */
+const UNPAID = new Set(['created', 'authenticated', 'halted', 'expired']);
 
+/**
+ * Only a paid cycle grants play: Razorpay "active", or a cancelled / renewal-pending subscription
+ * whose already-paid cycle (currentEnd) hasn't run out yet.
+ */
 export function activePlan(sub: { plan: PlanId; status: string; currentEnd: Date | null } | null | undefined): PlanId | null {
-  if (!sub) return null;
-  if (LIVE.has(sub.status)) return sub.plan;
-  if (sub.currentEnd && sub.currentEnd.getTime() > Date.now() && sub.status !== 'halted') return sub.plan;
+  if (!sub || UNPAID.has(sub.status)) return null;
+  if (sub.status === 'active') return sub.plan;
+  if (sub.currentEnd && sub.currentEnd.getTime() > Date.now()) return sub.plan;
   return null;
 }

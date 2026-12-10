@@ -6,6 +6,9 @@ import { AuthModule, ClerkAuthGuard, Public } from './auth/auth';
 import { GamesModule } from './games/games.module';
 import { InfraModule } from './infra/infra.module';
 import { LibraryModule } from './library/library.module';
+import { MailModule } from './mail/mail.service';
+import { MetricsModule } from './metrics/metrics.service';
+import { TurnstileModule } from './common/turnstile.service';
 import { PrismaModule, PrismaService } from './prisma/prisma.service';
 import { SessionsModule } from './sessions/sessions.module';
 import { StatsModule } from './stats/stats.module';
@@ -29,6 +32,9 @@ class HealthController {
     ConfigModule.forRoot({ isGlobal: true }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
     PrismaModule,
+    MetricsModule,
+    MailModule,
+    TurnstileModule,
     AuthModule,
     InfraModule,
     UsersModule,

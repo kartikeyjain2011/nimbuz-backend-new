@@ -1,0 +1,24 @@
+// Grafana Alloy: scrape the Nimbus API's /metrics and push to Grafana Cloud (Prometheus / Mimir).
+// Grafana Cloud → your stack → Prometheus → "Send metrics" gives the URL, username (instance id) and an access-policy token.
+// Env: NIMBUS_API (host:port, e.g. nimbus-api.nimbus.svc:4000), METRICS_TOKEN, GRAFANA_PROM_URL, GRAFANA_PROM_USER, GRAFANA_CLOUD_TOKEN
+
+prometheus.scrape "nimbus_api" {
+  targets         = [{ "__address__" = sys.env("NIMBUS_API"), "service" = "nimbus-api" }]
+  metrics_path    = "/metrics"
+  scrape_interval = "30s"
+  authorization {
+    type        = "Bearer"
+    credentials = sys.env("METRICS_TOKEN")
+  }
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_PROM_URL") // https://prometheus-prod-xx-prod-ap-south-1.grafana.net/api/prom/push
+    basic_auth {
+      username = sys.env("GRAFANA_PROM_USER")
+      password = sys.env("GRAFANA_CLOUD_TOKEN")
+    }
+  }
+}

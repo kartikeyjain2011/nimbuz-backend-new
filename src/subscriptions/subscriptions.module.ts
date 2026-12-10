@@ -1,16 +1,129 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, Body, Controller, Get, Global, Headers, HttpCode, Module, Post, Req, type RawBodyRequest } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, Post, Query, Req, type RawBodyRequest } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PlanId } from '@prisma/client';
-import { IsEnum, IsIn, IsString } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { WaitlistService } from '../waitlist/waitlist.service';
 import type { Request } from 'express';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
+import { activePlan } from '../common/plans';
+import { TurnstileService } from '../common/turnstile.service';
+
+/** The browser's IP: the website forwards it as x-nimbus-client-ip (its own server calls us); else the proxy chain. */
+const clientIp = (req: Request) => (req.headers['x-nimbus-client-ip'] as string | undefined)?.split(',')[0].trim() || req.ip;
+import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService } from './razorpay.service';
 import { SubscriptionsService } from './subscriptions.service';
 
 class CheckoutDto {
   @IsEnum(PlanId) plan!: PlanId;
   @IsIn([1, 3, 6, 12]) months!: number;
+  /** true = this purchase reserves a pre-launch waitlist spot */
+  @IsOptional() @IsBoolean() waitlist?: boolean;
+  /** Cloudflare Turnstile token (required for waitlist checkouts when TURNSTILE_SECRET_KEY is set) */
+  @IsOptional() @IsString() turnstileToken?: string;
+}
+
+class ClaimDto {
+  @IsOptional() @IsString() turnstileToken?: string;
+}
+
+class ApproveDto {
+  /** specific waitlist entry ids … */
+  @IsOptional() @IsArray() @IsString({ each: true }) ids?: string[];
+  /** … or the next N reserved spots in order */
+  @IsOptional() @IsInt() @Min(1) @Max(1000) next?: number;
+}
+
+class InviteDto {
+  @IsArray() @ArrayMaxSize(100) @IsEmail({}, { each: true }) emails!: string[];
+}
+
+class PlanFailedDto {
+  @IsString() @MaxLength(300) reason!: string;
+  @IsEnum(PlanId) plan!: PlanId;
+  @IsIn([1, 3, 6, 12]) months!: number;
+  @IsOptional() @IsString() subscriptionId?: string;
+  @IsOptional() @IsString() paymentId?: string;
+}
+
+class WaitlistFailedDto {
+  @IsString() @MaxLength(300) reason!: string;
+  @IsOptional() @IsEnum(PlanId) plan?: PlanId;
+  @IsOptional() @IsIn([1, 3, 6, 12]) months?: number;
+  @IsOptional() @IsString() subscriptionId?: string;
+  @IsOptional() @IsString() paymentId?: string;
+}
+
+@ApiTags('waitlist')
+@ApiBearerAuth()
+@Controller('waitlist')
+export class WaitlistController {
+  constructor(
+    private readonly waitlist: WaitlistService,
+    private readonly subs: SubscriptionsService,
+    private readonly razorpay: RazorpayService,
+    private readonly turnstile: TurnstileService,
+    private readonly config: ConfigService,
+  ) {}
+
+  private admin(userId: string) {
+    const admins = (this.config.get<string>('ADMIN_USER_IDS') ?? '').split(',').map((s) => s.trim());
+    if (!admins.includes(userId)) throw new ForbiddenException();
+  }
+
+  /** The caller's reservation (if any) and how many spots are reserved overall. */
+  @Get('me')
+  me(@CurrentUser() { userId }: AuthUser) {
+    return this.waitlist.me(userId);
+  }
+
+  /** Admin: every waitlist entry in spot order (?status=reserved|approved|failed). */
+  @Get('admin/entries')
+  entries(@CurrentUser() { userId }: AuthUser, @Query('status') status?: string) {
+    this.admin(userId);
+    return this.waitlist.list(status);
+  }
+
+  /** Admin: let people in — marks them approved, unlocks their dashboard and emails "you're in". */
+  @Post('admin/approve')
+  @HttpCode(200)
+  approve(@CurrentUser() { userId }: AuthUser, @Body() dto: ApproveDto) {
+    this.admin(userId);
+    if (!dto.ids?.length && !dto.next) throw new BadRequestException('Pass ids or next');
+    return this.waitlist.approve(dto);
+  }
+
+  /** Admin: Clerk invitations for people without a Nimbus account yet (they sign up, buy a plan, get a spot). */
+  @Post('admin/invite')
+  @HttpCode(200)
+  invite(@CurrentUser() { userId }: AuthUser, @Body() dto: InviteDto) {
+    this.admin(userId);
+    return this.waitlist.invite(dto.emails);
+  }
+
+  /** Already paying for a plan → reserve a spot with it, no second payment. */
+  @Post('claim')
+  async claim(@CurrentUser() { userId }: AuthUser, @Body() dto: ClaimDto, @Req() req: Request) {
+    await this.turnstile.assertHuman(dto.turnstileToken, clientIp(req));
+    const sub = await this.subs.sync(userId).catch(() => this.subs.current(userId));
+    if (!sub || !activePlan(sub)) throw new ForbiddenException({ code: 'NO_PLAN', message: 'Buy a plan to reserve your waitlist spot' });
+    const remote = await this.razorpay.fetch(sub.razorpaySubscriptionId);
+    return this.waitlist.reserve(userId, { ...remote, notes: { ...remote.notes, plan: sub.plan, months: String(sub.months) } });
+  }
+
+  /** Checkout reported a failed / abandoned payment → record it and send the failure mail. */
+  @Post('failed')
+  @HttpCode(200)
+  async failed(@CurrentUser() { userId }: AuthUser, @Body() dto: WaitlistFailedDto) {
+    if (dto.subscriptionId) {
+      const remote = await this.razorpay.fetch(dto.subscriptionId).catch(() => null);
+      if (remote?.notes?.userId !== userId) throw new ForbiddenException('Subscription does not belong to this account');
+      if (remote.status === 'active') return this.waitlist.reserve(userId, remote, dto.paymentId); // it went through after all
+    }
+    return this.waitlist.fail(userId, dto);
+  }
 }
 
 class VerifyDto {
@@ -30,11 +143,14 @@ export class SubscriptionsController {
   constructor(
     private readonly subs: SubscriptionsService,
     private readonly razorpay: RazorpayService,
+    private readonly turnstile: TurnstileService,
   ) {}
 
+  /** Current subscription, refreshed from Razorpay. `playable` = a paid cycle is running. */
   @Get('subscription')
-  current(@CurrentUser() { userId }: AuthUser) {
-    return this.subs.current(userId);
+  async current(@CurrentUser() { userId }: AuthUser) {
+    const sub = await this.subs.sync(userId).catch(() => this.subs.current(userId));
+    return sub && { ...sub, playable: activePlan(sub) !== null };
   }
 
   @Get('subscription/payments')
@@ -43,13 +159,21 @@ export class SubscriptionsController {
   }
 
   @Post('subscription/checkout')
-  checkout(@CurrentUser() { userId }: AuthUser, @Body() dto: CheckoutDto) {
-    return this.subs.checkout(userId, dto.plan, dto.months);
+  async checkout(@CurrentUser() { userId }: AuthUser, @Body() dto: CheckoutDto, @Req() req: Request) {
+    if (dto.waitlist) await this.turnstile.assertHuman(dto.turnstileToken, clientIp(req));
+    return this.subs.checkout(userId, dto.plan, dto.months, dto.waitlist);
   }
 
   @Post('subscription/verify')
   verify(@CurrentUser() { userId }: AuthUser, @Body() dto: VerifyDto) {
     return this.subs.verify(userId, dto.razorpay_payment_id, dto.razorpay_subscription_id, dto.razorpay_signature);
+  }
+
+  /** Checkout reported a failed payment → "payment failed" email (skipped if it actually went through). */
+  @Post('subscription/failed')
+  @HttpCode(200)
+  failed(@CurrentUser() { userId }: AuthUser, @Body() dto: PlanFailedDto) {
+    return this.subs.reportFailed(userId, dto);
   }
 
   @Post('subscription/downgrade')
@@ -74,5 +198,9 @@ export class SubscriptionsController {
 }
 
 @Global()
-@Module({ controllers: [SubscriptionsController], providers: [SubscriptionsService, RazorpayService], exports: [SubscriptionsService] })
+@Module({
+  controllers: [SubscriptionsController, WaitlistController],
+  providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService],
+  exports: [SubscriptionsService],
+})
 export class SubscriptionsModule {}

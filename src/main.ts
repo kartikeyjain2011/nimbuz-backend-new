@@ -4,6 +4,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { loadVaultSecrets } from './oci/vault';
 
 // Prisma returns BigInt for installBytes; JSON can't serialise BigInt natively
 (BigInt.prototype as unknown as { toJSON: () => number }).toJSON = function (this: bigint) {
@@ -27,6 +28,7 @@ function checkEnv() {
 }
 
 async function bootstrap() {
+  await loadVaultSecrets();
   if (prod) checkEnv();
 
   // rawBody is needed to verify Razorpay and Clerk webhook signatures
@@ -40,7 +42,7 @@ async function bootstrap() {
     origin: (process.env.CORS_ORIGINS ?? 'http://localhost:3000').split(',').map((s) => s.trim()),
     credentials: true,
   });
-  app.setGlobalPrefix('v1', { exclude: ['health', 'docs'] });
+  app.setGlobalPrefix('v1', { exclude: ['health', 'docs', 'metrics'] });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
 
   if (!prod || process.env.ENABLE_DOCS === 'true') {

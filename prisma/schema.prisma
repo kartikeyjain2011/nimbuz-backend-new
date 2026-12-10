@@ -27,6 +27,7 @@ model User {
   devices      Device[]
   stats        UserStats?
   payments     Payment[]
+  waitlist     WaitlistEntry?
 }
 
 // ─── Billing ─────────────────────────────────────────────────────────────────
@@ -52,6 +53,58 @@ model Subscription {
   cancelAtEnd            Boolean   @default(false)
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
+}
+
+enum MailStatus {
+  pending // waiting to be sent (or retried)
+  queued // handed to Kafka, a consumer will send it
+  sent
+  dead // gave up after MAIL_MAX_ATTEMPTS
+}
+
+/// Transactional email outbox. The key makes each mail exist at most once even when the browser and
+/// Razorpay's webhook report the same event; a worker (or the Kafka consumer) sends and retries it.
+model MailLog {
+  key           String     @id // e.g. receipt:pay_123
+  to            String
+  subject       String
+  html          String     @default("")
+  text          String     @default("")
+  status        MailStatus @default(sent)
+  attempts      Int        @default(0)
+  nextAttemptAt DateTime   @default(now())
+  lastError     String?
+  sentAt        DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @default(now()) @updatedAt
+
+  @@index([status, nextAttemptAt])
+}
+
+enum WaitlistStatus {
+  reserved
+  approved // let in by an admin — access granted
+  failed
+}
+
+/// Pre-launch reservation: a spot is only reserved once the plan payment is charged.
+model WaitlistEntry {
+  id                     String         @id @default(cuid())
+  /// spot number shown to the user (#1, #2, …)
+  position               Int            @unique @default(autoincrement())
+  userId                 String         @unique
+  user                   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  email                  String?
+  plan                   PlanId
+  months                 Int
+  status                 WaitlistStatus
+  razorpaySubscriptionId String?
+  paymentId              String?
+  amount                 Int? // paise
+  failReason             String?
+  approvedAt             DateTime?
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
 }
 
 model Payment {

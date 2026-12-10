@@ -1,0 +1,95 @@
+import type { ConfigService } from '@nestjs/config';
+import { describe, expect, it, vi } from 'vitest';
+import type { Mail } from '../mail/mail.service';
+import { PurchaseMailService } from '../subscriptions/purchase-mail.service';
+import { WaitlistService } from './waitlist.service';
+
+type Row = { id: string; position: number; userId: string; status: 'reserved' | 'failed'; plan: 'pro'; months: number; paymentId: string | null; razorpaySubscriptionId: string | null; failReason: string | null; updatedAt: Date };
+
+function setup() {
+  let row: Row | null = null;
+  const sent: Mail[] = [];
+  const prisma = {
+    waitlistEntry: {
+      findUnique: vi.fn(async () => row),
+      findUniqueOrThrow: vi.fn(async () => row!),
+      count: vi.fn(async () => (row?.status === 'reserved' ? 1 : 0)),
+      create: vi.fn(async ({ data }: { data: Omit<Row, 'id' | 'position' | 'updatedAt'> }) => (row = { ...data, id: 'w1', position: 1, updatedAt: new Date() } as Row)),
+      updateMany: vi.fn(async ({ where, data }: { where: { status: string }; data: Partial<Row> }) => {
+        if (row?.status !== where.status) return { count: 0 };
+        row = { ...row, ...data } as Row;
+        return { count: 1 };
+      }),
+      upsert: vi.fn(async ({ create, update }: { create: Row; update: Partial<Row> }) => (row = row ? ({ ...row, ...update } as Row) : ({ ...create, id: 'w1', position: 1, updatedAt: new Date() } as Row))),
+    },
+  };
+  const users = { ensure: vi.fn(async () => ({ email: 'gamer@example.com', name: 'Asha K' })) };
+  const keys = new Set<string>();
+  const mail = {
+    sendOnce: vi.fn(async (key: string, m: Mail) => {
+      if (keys.has(key)) return false;
+      keys.add(key);
+      sent.push(m);
+      return true;
+    }),
+  };
+  const razorpay = { payment: vi.fn(async () => ({ id: 'pay_1', amount: 149900, currency: 'INR', status: 'captured', method: 'upi', created_at: 1_765_000_000 })) };
+  const config = { get: () => undefined } as unknown as ConfigService;
+  const clerk = { client: { users: { updateUserMetadata: vi.fn(async () => ({})) } } };
+  const metrics = { waitlist: { inc: vi.fn() } };
+  const svc = new WaitlistService(prisma as never, users as never, mail as never, razorpay as never, config, clerk as never, metrics as never);
+  return { svc, sent, row: () => row, mail, users, razorpay, config };
+}
+
+const remote = { id: 'sub_1', plan_id: 'plan_x', status: 'active', notes: { userId: 'u1', plan: 'pro', months: '1' } };
+
+describe('purchase receipts', () => {
+  it('a waitlist purchase gets one receipt, not a waitlist one and a plan one', async () => {
+    const ctx = setup();
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config);
+    await ctx.svc.reserve('u1', remote, 'pay_1');
+    await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true);
+    expect(ctx.sent.filter((m) => /Payment received|Welcome/.test(m.subject))).toHaveLength(1);
+  });
+
+  it('first charge says welcome, renewals say renewal, each payment mailed once', async () => {
+    const ctx = setup();
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config);
+    await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true);
+    await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true); // webhook after browser verify
+    await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_2', false);
+    expect(ctx.sent.map((m) => m.subject)).toEqual(['Welcome to Nimbus Pro — payment received', 'Your Nimbus Pro renewal receipt — ₹1,499']);
+  });
+});
+
+describe('WaitlistService', () => {
+  it('reserving with an existing plan sends only the confirmation, no receipt', async () => {
+    const { svc, sent, row } = setup();
+    await svc.reserve('u1', remote); // claim: no new payment
+    expect(row()?.status).toBe('reserved');
+    expect(sent.map((m) => m.subject)).toEqual(["You're on the Nimbus waitlist — spot #1"]);
+  });
+
+  it('reserves once and sends the receipt + confirmation exactly once', async () => {
+    const { svc, sent, row } = setup();
+    await svc.reserve('u1', remote, 'pay_1');
+    await svc.reserve('u1', remote, 'pay_1'); // webhook arriving after the browser verify
+    expect(row()?.status).toBe('reserved');
+    expect(sent.map((m) => m.subject)).toEqual(['Payment received — ₹1,499 for Nimbus Pro', "You're on the Nimbus waitlist — spot #1"]);
+    expect(sent[0].html).toContain('pay_1');
+  });
+
+  it('sends one failure mail per failed attempt and never downgrades a reserved spot', async () => {
+    const { svc, sent, row } = setup();
+    await svc.fail('u1', { reason: 'Card declined', plan: 'pro', months: 1, subscriptionId: 'sub_1', paymentId: 'pay_bad' });
+    await svc.fail('u1', { reason: 'Card declined', plan: 'pro', months: 1, subscriptionId: 'sub_1', paymentId: 'pay_bad' });
+    expect(sent).toHaveLength(1);
+    expect(row()?.status).toBe('failed');
+
+    await svc.reserve('u1', remote, 'pay_1'); // retried and paid
+    expect(row()?.status).toBe('reserved');
+    await svc.fail('u1', { reason: 'late webhook', subscriptionId: 'sub_1' });
+    expect(row()?.status).toBe('reserved');
+    expect(sent).toHaveLength(3);
+  });
+});

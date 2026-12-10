@@ -1,0 +1,56 @@
+# Prometheus alert rules for Grafana Cloud.
+# Upload: mimirtool rules load deploy/grafana/alerts.yaml --address=<GRAFANA_PROM_URL without /api/prom/push> --id=<GRAFANA_PROM_USER> --key=<token>
+# (or Grafana Cloud → Alerting → Alert rules → Import). Route notifications to email / Slack in Alerting → Contact points.
+namespace: nimbus
+groups:
+  - name: nimbus-api
+    rules:
+      - alert: NimbusApiDown
+        expr: up{service="nimbus-api"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: Nimbus API is not responding to metric scrapes
+
+      - alert: NimbusHigh5xxRate
+        expr: sum(rate(nimbus_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(nimbus_http_requests_total[5m])), 0.001) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: More than 5% of API requests are failing with 5xx
+
+      - alert: NimbusSlowApi
+        expr: histogram_quantile(0.95, sum by (le) (rate(nimbus_http_request_duration_seconds_bucket[5m]))) > 2
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: 95th-percentile API latency above 2s
+
+  - name: nimbus-mail
+    rules:
+      - alert: NimbusMailBacklog
+        expr: nimbus_mail_outbox_pending > 50
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: Emails are piling up in the outbox (OCI Email Delivery or Kafka problem)
+
+      - alert: NimbusMailDead
+        expr: increase(nimbus_mail_failed_total{final="true"}[1h]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: An email failed every retry — a customer didn't get a receipt or confirmation
+
+  - name: nimbus-payments
+    rules:
+      - alert: NimbusPaymentFailureSpike
+        expr: sum(increase(nimbus_payments_total{outcome="failed"}[30m])) > 10
+        labels: { severity: warning }
+        annotations:
+          summary: Unusually many failed Razorpay payments in the last 30 minutes
+
+      - alert: NimbusWebhookErrors
+        expr: sum(increase(nimbus_razorpay_webhooks_total{result="error"}[15m])) > 3
+        labels: { severity: critical }
+        annotations:
+          summary: Razorpay webhooks are failing — subscriptions may not update

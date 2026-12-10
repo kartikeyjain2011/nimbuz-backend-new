@@ -12,6 +12,8 @@ export type RzSubscription = {
   status: string;
   current_start?: number | null;
   current_end?: number | null;
+  /** charges collected so far (1 after the first payment) */
+  paid_count?: number;
   notes?: Record<string, string>;
 };
 
@@ -60,16 +62,17 @@ export class RazorpayService {
     return id;
   }
 
-  async create(plan: PlanId, months: Months, userId: string) {
+  async create(plan: PlanId, months: Months, userId: string, waitlist = false) {
     return this.rz<RzSubscription>('/subscriptions', 'POST', {
       plan_id: await this.planId(plan, months),
       total_count: Math.ceil(120 / months),
       customer_notify: 1,
-      notes: { userId, plan, months: String(months) },
+      notes: { userId, plan, months: String(months), ...(waitlist && { waitlist: '1' }) },
     });
   }
 
   fetch = (id: string) => this.rz<RzSubscription>(`/subscriptions/${id}`);
+  payment = (id: string) => this.rz<{ id: string; amount: number; currency: string; status: string; method?: string; created_at?: number }>(`/payments/${id}`);
   cancel = (id: string, atCycleEnd: boolean) => this.rz<RzSubscription>(`/subscriptions/${id}/cancel`, 'POST', { cancel_at_cycle_end: atCycleEnd ? 1 : 0 });
 
   async changePlan(id: string, plan: PlanId, months: Months) {
