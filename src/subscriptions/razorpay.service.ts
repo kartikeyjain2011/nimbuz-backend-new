@@ -1,8 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { BadGatewayException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PlanId } from '@prisma/client';
-import { cyclePrice, PLANS, type Months } from '../common/plans';
+import { BILLING_MONTHS, PLANS, price, type ActivePlanId } from '../common/plans';
 
 const API = 'https://api.razorpay.com/v1';
 
@@ -14,8 +13,13 @@ export type RzSubscription = {
   current_end?: number | null;
   /** charges collected so far (1 after the first payment) */
   paid_count?: number;
+  /** a plan change is queued for the next renewal */
+  has_scheduled_changes?: boolean;
   notes?: Record<string, string>;
 };
+
+export type RzOrder = { id: string; amount: number; amount_paid: number; currency: string; status: 'created' | 'attempted' | 'paid'; receipt?: string; notes?: Record<string, string>; created_at?: number };
+export type RzPayment = { id: string; order_id?: string; amount: number; currency: string; status: 'created' | 'authorized' | 'captured' | 'refunded' | 'failed'; method?: string; created_at?: number; error_description?: string; notes?: Record<string, string> };
 
 const safeEqual = (a: string, b: string) => {
   const x = Buffer.from(a);
@@ -40,34 +44,43 @@ export class RazorpayService {
     return json as T;
   }
 
-  /** Razorpay plan for a Nimbus plan + billing cycle, created on first use and reused after. */
-  async planId(plan: PlanId, months: Months) {
-    const key = `nimbus-${plan}-${months}m-${cyclePrice(plan, months)}`;
+  /**
+   * Yearly Razorpay plan for a Nimbus plan at the founding or regular price (GST included), created on first use.
+   * The price is part of the key, so changing PRICES creates new Razorpay plans instead of reusing stale ones.
+   */
+  async planId(plan: ActivePlanId, founding: boolean) {
+    const p = price(plan, founding);
+    const key = `nimbus-${plan}-yearly-${founding ? 'founding' : 'regular'}-${p.total}`;
     const cached = this.planCache.get(key);
     if (cached) return cached;
 
     const existing = await this.rz<{ items: { id: string; notes?: Record<string, string> }[] }>('/plans?count=100');
-    const found = existing.items.find((p) => p.notes?.key === key);
+    const found = existing.items.find((x) => x.notes?.key === key);
     const id =
       found?.id ??
       (
         await this.rz<{ id: string }>('/plans', 'POST', {
-          period: 'monthly',
-          interval: months,
-          item: { name: `Nimbus ${PLANS[plan].name} · ${months} month${months > 1 ? 's' : ''}`, amount: cyclePrice(plan, months) * 100, currency: 'INR' },
-          notes: { key, plan, months: String(months) },
+          period: 'yearly',
+          interval: 1,
+          item: {
+            name: `Nimbus ${PLANS[plan].name} · yearly${founding ? ' (founding)' : ''}`,
+            amount: p.total * 100,
+            currency: 'INR',
+            description: `₹${p.base} + 18% GST (₹${p.gst})`,
+          },
+          notes: { key, plan, founding: founding ? '1' : '0' },
         })
       ).id;
     this.planCache.set(key, id);
     return id;
   }
 
-  async create(plan: PlanId, months: Months, userId: string, waitlist = false) {
+  async create(plan: ActivePlanId, userId: string, opts: { founding: boolean; waitlist?: boolean }) {
     return this.rz<RzSubscription>('/subscriptions', 'POST', {
-      plan_id: await this.planId(plan, months),
-      total_count: Math.ceil(120 / months),
+      plan_id: await this.planId(plan, opts.founding),
+      total_count: 10, // years
       customer_notify: 1,
-      notes: { userId, plan, months: String(months), ...(waitlist && { waitlist: '1' }) },
+      notes: { userId, plan, months: String(BILLING_MONTHS), ...(opts.founding && { founding: '1' }), ...(opts.waitlist && { waitlist: '1' }) },
     });
   }
 
@@ -75,12 +88,31 @@ export class RazorpayService {
   payment = (id: string) => this.rz<{ id: string; amount: number; currency: string; status: string; method?: string; created_at?: number }>(`/payments/${id}`);
   cancel = (id: string, atCycleEnd: boolean) => this.rz<RzSubscription>(`/subscriptions/${id}/cancel`, 'POST', { cancel_at_cycle_end: atCycleEnd ? 1 : 0 });
 
-  async changePlan(id: string, plan: PlanId, months: Months) {
-    return this.rz<RzSubscription>(`/subscriptions/${id}`, 'PATCH', { plan_id: await this.planId(plan, months), schedule_change_at: 'cycle_end', customer_notify: 1 });
+  /** Switch the plan / price from the next renewal (downgrades, and founding → regular price after year one). */
+  async changePlan(id: string, plan: ActivePlanId, founding = false) {
+    return this.rz<RzSubscription>(`/subscriptions/${id}`, 'PATCH', { plan_id: await this.planId(plan, founding), schedule_change_at: 'cycle_end', customer_notify: 1 });
   }
 
   verifyCheckout(paymentId: string, subscriptionId: string, signature: string) {
     const expected = createHmac('sha256', this.config.getOrThrow<string>('RAZORPAY_KEY_SECRET')).update(`${paymentId}|${subscriptionId}`).digest('hex');
+    return safeEqual(expected, signature);
+  }
+
+  /* ---------- one-time plan purchases (Razorpay Orders — no mandate, no auto-renewal) ---------- */
+
+  /** A single charge for one year of access. `amount` is in rupees (GST included). */
+  createOrder(amountRupees: number, receipt: string, notes: Record<string, string>) {
+    return this.rz<RzOrder>('/orders', 'POST', { amount: Math.round(amountRupees * 100), currency: 'INR', receipt: receipt.slice(0, 40), payment_capture: 1, notes });
+  }
+
+  fetchOrder = (id: string) => this.rz<RzOrder>(`/orders/${id}`);
+  orderPayments = (id: string) => this.rz<{ items: RzPayment[] }>(`/orders/${id}/payments`);
+  /** Only needed if a payment stays "authorized" (auto-capture normally does this). */
+  capture = (paymentId: string, amountPaise: number) => this.rz<RzPayment>(`/payments/${paymentId}/capture`, 'POST', { amount: amountPaise, currency: 'INR' });
+
+  /** Checkout signature for orders: HMAC-SHA256(order_id + "|" + payment_id). */
+  verifyOrderSignature(orderId: string, paymentId: string, signature: string) {
+    const expected = createHmac('sha256', this.config.getOrThrow<string>('RAZORPAY_KEY_SECRET')).update(`${orderId}|${paymentId}`).digest('hex');
     return safeEqual(expected, signature);
   }
 

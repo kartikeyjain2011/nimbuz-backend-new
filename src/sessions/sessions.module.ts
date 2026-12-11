@@ -1,10 +1,11 @@
-import { Body, Controller, Delete, Get, HttpCode, Module, Param, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Module, Param, Post, Sse } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, ValidateNested } from 'class-validator';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { StatsModule } from '../stats/stats.module';
 import { SessionsService } from './sessions.service';
+import { UsageService } from './usage.service';
 
 class JoinQueueDto {
   @IsString() game!: string;
@@ -29,7 +30,10 @@ class StartSessionDto {
 @ApiBearerAuth()
 @Controller()
 export class SessionsController {
-  constructor(private readonly sessions: SessionsService) {}
+  constructor(
+    private readonly sessions: SessionsService,
+    private readonly usageService: UsageService,
+  ) {}
 
   @Public()
   @Get('regions')
@@ -73,6 +77,18 @@ export class SessionsController {
     return this.sessions.recent(userId);
   }
 
+  /** Gaming hours: this month's limit / used / remaining, reset date, and the live session (if any). */
+  @Get('usage')
+  usage(@CurrentUser() { userId }: AuthUser) {
+    return this.usageService.usage(userId);
+  }
+
+  /** Same as GET /usage, pushed live as server-sent events (text/event-stream). */
+  @Sse('usage/stream')
+  usageStream(@CurrentUser() { userId }: AuthUser) {
+    return this.usageService.stream(userId);
+  }
+
   /** Poll while status is "starting"; when "running" includes { stream: { url, token } } for the VM's agent. */
   @Get('sessions/:id')
   get(@CurrentUser() { userId }: AuthUser, @Param('id') id: string) {
@@ -80,5 +96,5 @@ export class SessionsController {
   }
 }
 
-@Module({ imports: [StatsModule], controllers: [SessionsController], providers: [SessionsService] })
+@Module({ imports: [StatsModule], controllers: [SessionsController], providers: [SessionsService, UsageService] })
 export class SessionsModule {}

@@ -33,6 +33,9 @@ model User {
 // ─── Billing ─────────────────────────────────────────────────────────────────
 
 enum PlanId {
+  standard
+  performance
+  // retired plans — kept so existing rows stay valid; can't be bought any more
   basic
   pro
   premium
@@ -51,6 +54,8 @@ model Subscription {
   currentEnd             DateTime?
   pendingPlan            PlanId?
   cancelAtEnd            Boolean   @default(false)
+  /// bought at the founding price (first FOUNDING_LIMIT customers); renews at the regular price
+  founding               Boolean   @default(false)
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 }
@@ -266,11 +271,16 @@ model PlaySession {
   streamUrl  String?
   failReason String?
   startedAt  DateTime      @default(now())
+  /// when the rig became playable — gaming hours are counted from here (boot time is free)
+  runningAt  DateTime?
   endedAt    DateTime?
+  /// user | quota (monthly hours used up) | max_length | sweeper
+  endReason  String?
   deviceId   String?
   device     Device?       @relation(fields: [deviceId], references: [id])
 
   @@index([userId, startedAt])
+  @@index([userId, runningAt])
 }
 
 model Device {

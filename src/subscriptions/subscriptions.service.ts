@@ -1,13 +1,18 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { PlanId, Prisma, Subscription } from '@prisma/client';
 import { ClerkService } from '../auth/auth';
-import { activePlan, isMonths, tier, type Months } from '../common/plans';
+import { ACTIVE_PLANS, activePlan, FOUNDING_LIMIT, GST_RATE, isActivePlan, PLANS, price, tier, type Months } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
 import { WaitlistService } from '../waitlist/waitlist.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { PurchaseMailService } from './purchase-mail.service';
-import { RazorpayService, type RzSubscription } from './razorpay.service';
+import { RazorpayService, type RzOrder, type RzPayment, type RzSubscription } from './razorpay.service';
+
+/** One-time plans give this many days of access from the payment date. */
+const ACCESS_DAYS = 365;
+/** Rows created from a one-time Razorpay Order (vs a legacy auto-renewing subscription). */
+export const isOrder = (id: string) => id.startsWith('order_');
 
 const toDate = (unix?: number | null) => (unix ? new Date(unix * 1000) : null);
 
@@ -61,6 +66,7 @@ export class SubscriptionsService {
    */
   async sync(userId: string) {
     const sub = await this.current(userId);
+    if (sub && isOrder(sub.razorpaySubscriptionId)) return sub; // one-time purchase: nothing changes on Razorpay's side
     if (!sub) {
       const user = await this.clerk.client.users.getUser(userId);
       const id = (user.publicMetadata.subscription as { subscriptionId?: string } | undefined)?.subscriptionId;
@@ -72,7 +78,7 @@ export class SubscriptionsService {
     }
     const remote = await this.razorpay.fetch(sub.razorpaySubscriptionId);
     let { plan, pendingPlan } = sub;
-    if (pendingPlan && remote.plan_id === (await this.razorpay.planId(pendingPlan, sub.months as Months))) {
+    if (pendingPlan && isActivePlan(pendingPlan) && remote.plan_id === (await this.razorpay.planId(pendingPlan, false))) {
       plan = pendingPlan;
       pendingPlan = null;
     }
@@ -81,15 +87,113 @@ export class SubscriptionsService {
     return this.save(userId, { ...sub, plan, pendingPlan, status: remote.status, currentStart: toDate(remote.current_start) ?? sub.currentStart, currentEnd });
   }
 
-  async checkout(userId: string, plan: PlanId, months: number, waitlist = false) {
-    if (!isMonths(months)) throw new BadRequestException('months must be 1, 3, 6 or 12');
-    const user = await this.users.ensure(userId);
-    const current = await this.plan(userId);
-    if (current && tier(plan) <= tier(current)) throw new BadRequestException('Use downgrade for a lower or equal plan');
-    const sub = await this.razorpay.create(plan, months, userId, waitlist);
-    return { subscriptionId: sub.id, key: this.razorpay.keyId, prefill: { name: user.name ?? undefined, email: user.email ?? undefined } };
+  /** Founding spots left (first FOUNDING_LIMIT paid subscriptions across both plans) and current prices. */
+  async pricing() {
+    const taken = await this.prisma.subscription.count({ where: { founding: true, status: { notIn: ['created', 'authenticated'] } } });
+    const remaining = Math.max(0, FOUNDING_LIMIT - taken);
+    const founding = remaining > 0;
+    return {
+      billing: 'yearly' as const,
+      gstRate: GST_RATE,
+      founding: { active: founding, limit: FOUNDING_LIMIT, remaining },
+      plans: ACTIVE_PLANS.map((id) => ({ id, name: PLANS[id].name, price: price(id, founding), founding: price(id, true), regular: price(id, false) })),
+    };
   }
 
+  /**
+   * One-time purchase: a single Razorpay Order for one year of access — no mandate, no auto-renewal.
+   * Upgrading Standard → Performance charges only the price difference and keeps the same end date.
+   */
+  async checkout(userId: string, plan: PlanId, waitlist = false) {
+    if (!isActivePlan(plan)) throw new BadRequestException('That plan is no longer available — choose Standard or Performance');
+    const user = await this.users.ensure(userId);
+    const sub = await this.current(userId);
+    const currentPlan = activePlan(sub);
+    if (currentPlan && isActivePlan(currentPlan) && tier(plan) <= tier(currentPlan)) {
+      throw new BadRequestException(`You already have ${PLANS[currentPlan].name} until ${sub?.currentEnd?.toLocaleDateString('en-IN', { dateStyle: 'medium', timeZone: 'Asia/Kolkata' }) ?? 'the end of your year'}`);
+    }
+
+    const upgradeFrom = currentPlan && isActivePlan(currentPlan) && sub && isOrder(sub.razorpaySubscriptionId) ? currentPlan : null;
+    const { founding: f } = await this.pricing();
+    const founding = upgradeFrom ? sub!.founding : f.active;
+    const full = price(plan, founding);
+    const amount = upgradeFrom ? Math.max(1, full.total - price(upgradeFrom, founding).total) : full.total;
+
+    const order = await this.razorpay.createOrder(amount, `nb_${Date.now().toString(36)}`, {
+      userId,
+      plan,
+      months: String(12),
+      kind: upgradeFrom ? 'upgrade' : 'purchase',
+      ...(upgradeFrom && { upgradeFrom }),
+      ...(founding && { founding: '1' }),
+      ...(waitlist && { waitlist: '1' }),
+    });
+    return {
+      orderId: order.id,
+      amount: order.amount, // paise
+      currency: order.currency,
+      key: this.razorpay.keyId,
+      prefill: { name: user.name ?? undefined, email: user.email ?? undefined },
+      price: full,
+      chargeTotal: amount,
+      upgradeFrom,
+      founding,
+    };
+  }
+
+  /** Browser checkout succeeded: verify the signature, make sure the money was captured, then grant the year. */
+  async verifyOrder(userId: string, orderId: string, paymentId: string, signature: string) {
+    if (!this.razorpay.verifyOrderSignature(orderId, paymentId, signature)) throw new BadRequestException('Payment verification failed');
+    const order = await this.razorpay.fetchOrder(orderId);
+    if (order.notes?.userId !== userId) throw new ForbiddenException('This payment does not belong to this account');
+    let payment = await this.razorpay.payment(paymentId);
+    if ((payment as RzPayment).order_id && (payment as RzPayment).order_id !== orderId) throw new BadRequestException('Payment does not match the order');
+    if (payment.status === 'authorized') payment = await this.razorpay.capture(paymentId, payment.amount).catch(() => payment);
+    for (let i = 0; i < 5 && payment.status !== 'captured'; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      payment = await this.razorpay.payment(paymentId);
+    }
+    if (payment.status !== 'captured') throw new BadRequestException("Your bank hasn't confirmed the payment yet — we'll email you as soon as it does");
+    const result = await this.activateOrder(userId, order, paymentId);
+    return result;
+  }
+
+  /** Grant (or extend, for upgrades) one year of access for a paid order. Safe to call twice (browser + webhook). */
+  private async activateOrder(userId: string, order: RzOrder, paymentId: string) {
+    await this.users.ensure(userId);
+    const notes = order.notes ?? {};
+    const plan = notes.plan as PlanId;
+    const founding = notes.founding === '1';
+    const previous = await this.current(userId);
+
+    let sub = previous;
+    if (previous?.razorpaySubscriptionId !== order.id) {
+      // an old auto-renewing subscription must never charge again once a one-time plan is bought
+      if (previous && !isOrder(previous.razorpaySubscriptionId)) await this.razorpay.cancel(previous.razorpaySubscriptionId, false).catch(() => {});
+      const upgrade = notes.kind === 'upgrade' && previous?.currentEnd && previous.currentEnd > new Date();
+      const now = new Date();
+      sub = await this.save(userId, {
+        razorpaySubscriptionId: order.id,
+        plan,
+        months: 12,
+        status: 'active',
+        currentStart: upgrade ? previous!.currentStart : now,
+        currentEnd: upgrade ? previous!.currentEnd : new Date(now.getTime() + ACCESS_DAYS * 86_400_000),
+        pendingPlan: null,
+        cancelAtEnd: true, // one-time: nothing renews
+        founding: upgrade ? previous!.founding : founding,
+      });
+      this.metrics.payments.inc({ outcome: 'charged', plan });
+      this.log.log(`one-time ${notes.kind ?? 'purchase'} ${order.id}: ${plan} for ${userId} until ${sub.currentEnd?.toISOString()}`);
+    }
+
+    const asRemote = { id: order.id, plan_id: '', status: 'active', notes } as RzSubscription;
+    const waitlist = notes.waitlist === '1' ? await this.waitlist.reserve(userId, asRemote, paymentId) : null;
+    await this.mails.receipt(userId, this.mailSub(sub!), paymentId, true).catch((e) => this.log.warn(`receipt mail: ${(e as Error).message}`));
+    return { ...sub!, waitlist };
+  }
+
+  /** Legacy: auto-renewing Razorpay subscriptions bought before plans became one-time. */
   async verify(userId: string, paymentId: string, subscriptionId: string, signature: string) {
     if (!this.razorpay.verifyCheckout(paymentId, subscriptionId, signature)) throw new BadRequestException('Payment verification failed');
     let remote = await this.razorpay.fetch(subscriptionId);
@@ -109,8 +213,13 @@ export class SubscriptionsService {
   }
 
   /** Checkout reported a failed payment (the webhook may never come for a first attempt that was abandoned). */
-  async reportFailed(userId: string, dto: { reason: string; plan: PlanId; months: number; subscriptionId?: string; paymentId?: string }) {
-    if (dto.subscriptionId) {
+  async reportFailed(userId: string, dto: { reason: string; plan: PlanId; months: number; subscriptionId?: string; orderId?: string; paymentId?: string }) {
+    if (dto.orderId) {
+      const order = await this.razorpay.fetchOrder(dto.orderId).catch(() => null);
+      if (order?.notes?.userId !== userId) throw new ForbiddenException('This payment does not belong to this account');
+      if (order.status === 'paid') return { ok: true, charged: true };
+      dto = { ...dto, subscriptionId: dto.orderId };
+    } else if (dto.subscriptionId) {
       const remote = await this.razorpay.fetch(dto.subscriptionId).catch(() => null);
       if (remote?.notes?.userId !== userId) throw new ForbiddenException('Subscription does not belong to this account');
       if (remote.status === 'active') return { ok: true, charged: true };
@@ -126,9 +235,16 @@ export class SubscriptionsService {
   private async activate(userId: string, remote: RzSubscription) {
     const plan = remote.notes?.plan as PlanId;
     const months = Number(remote.notes?.months) as Months;
+    const founding = remote.notes?.founding === '1';
     const previous = await this.current(userId);
     if (previous && previous.razorpaySubscriptionId !== remote.id) {
       await this.razorpay.cancel(previous.razorpaySubscriptionId, false).catch(() => {});
+    }
+    // founding price is for the first year only: once charged, schedule the renewal at the regular price
+    if (founding && remote.status === 'active' && !remote.has_scheduled_changes && isActivePlan(plan)) {
+      await this.razorpay
+        .changePlan(remote.id, plan, false)
+        .catch((e) => this.log.error(`founding ${remote.id}: couldn't schedule regular-price renewal: ${(e as Error).message}`));
     }
     return this.save(userId, {
       razorpaySubscriptionId: remote.id,
@@ -139,15 +255,17 @@ export class SubscriptionsService {
       currentEnd: toDate(remote.current_end),
       pendingPlan: null,
       cancelAtEnd: false,
+      founding,
     });
   }
 
   async downgrade(userId: string, plan: PlanId) {
     const sub = await this.current(userId);
+    if (sub && isOrder(sub.razorpaySubscriptionId)) throw new BadRequestException("One-time plans don't renew, so there's nothing to downgrade — your plan simply ends on its end date");
     const current = activePlan(sub);
     if (!sub || !current) throw new BadRequestException('No active subscription');
-    if (tier(plan) >= tier(current)) throw new BadRequestException('Pick a lower plan to downgrade');
-    const remote = await this.razorpay.changePlan(sub.razorpaySubscriptionId, plan, sub.months as Months);
+    if (!isActivePlan(plan) || tier(plan) >= tier(current)) throw new BadRequestException('Pick a lower plan to downgrade');
+    const remote = await this.razorpay.changePlan(sub.razorpaySubscriptionId, plan, false);
     const saved = await this.save(userId, { ...sub, pendingPlan: plan, cancelAtEnd: false, status: remote.status, currentEnd: toDate(remote.current_end) ?? sub.currentEnd });
     await this.mails.downgradeScheduled(userId, this.mailSub(saved), plan).catch(() => {});
     return saved;
@@ -156,6 +274,7 @@ export class SubscriptionsService {
   async cancel(userId: string) {
     const sub = await this.current(userId);
     if (!sub) throw new BadRequestException('No subscription to cancel');
+    if (isOrder(sub.razorpaySubscriptionId)) throw new BadRequestException("One-time plans don't renew, so there's nothing to cancel. For a refund, see our Cancellation & Refund Policy");
     const remote = await this.razorpay.cancel(sub.razorpaySubscriptionId, true);
     const saved = await this.save(userId, { ...sub, cancelAtEnd: true, pendingPlan: null, status: remote.status, currentEnd: toDate(remote.current_end) ?? sub.currentEnd });
     await this.mails.cancelled(userId, this.mailSub(saved)).catch(() => {});
@@ -186,6 +305,33 @@ export class SubscriptionsService {
   }
 
   private async applyWebhook(body: { event: string; payload: Record<string, { entity: Record<string, unknown> }> }) {
+    // one-time purchases: order.paid grants the year (if the browser didn't already), payment.failed mails the customer
+    const orderPayment = body.payload.payment?.entity as RzPayment | undefined;
+    const orderEntity = body.payload.order?.entity as RzOrder | undefined;
+    const orderId = orderEntity?.id ?? orderPayment?.order_id;
+    if (orderId && !body.payload.subscription) {
+      const order = orderEntity ?? (await this.razorpay.fetchOrder(orderId));
+      const userId = order.notes?.userId;
+      if (!userId) return { ok: true, ignored: 'order without userId' };
+      if (orderPayment) {
+        await this.users.ensure(userId).catch(() => {});
+        await this.prisma.payment.upsert({
+          where: { id: orderPayment.id },
+          create: { id: orderPayment.id, userId, razorpaySubscriptionId: order.id, amount: orderPayment.amount, currency: orderPayment.currency, status: orderPayment.status, method: orderPayment.method },
+          update: { status: orderPayment.status },
+        });
+      }
+      if ((body.event === 'order.paid' || body.event === 'payment.captured') && orderPayment?.status === 'captured') {
+        await this.activateOrder(userId, order, orderPayment.id);
+      } else if (body.event === 'payment.failed' && orderPayment) {
+        const reason = orderPayment.error_description ?? 'Payment failed';
+        const plan = order.notes?.plan as PlanId;
+        if (order.notes?.waitlist === '1') await this.waitlist.fail(userId, { reason, plan, months: 12, subscriptionId: order.id, paymentId: orderPayment.id });
+        await this.mails.failed(userId, { plan, months: 12, reason, subscriptionId: order.id, paymentId: orderPayment.id });
+      }
+      return { ok: true };
+    }
+
     const remote = body.payload.subscription?.entity as RzSubscription | undefined;
     if (remote?.notes?.userId) {
       const userId = remote.notes.userId;
@@ -197,9 +343,13 @@ export class SubscriptionsService {
       } else if (sub && sub.razorpaySubscriptionId === remote.id) {
         let plan = sub.plan;
         let pendingPlan = sub.pendingPlan;
-        if (pendingPlan && remote.plan_id === (await this.razorpay.planId(pendingPlan, sub.months as Months))) {
+        if (pendingPlan && isActivePlan(pendingPlan) && remote.plan_id === (await this.razorpay.planId(pendingPlan, false))) {
           plan = pendingPlan;
           pendingPlan = null;
+        }
+        // first charge landed after checkout returned: schedule the founding member's year-2 regular price now
+        if (sub.founding && remote.status === 'active' && (remote.paid_count ?? 0) <= 1 && !remote.has_scheduled_changes && isActivePlan(plan)) {
+          await this.razorpay.changePlan(remote.id, plan, false).catch((e) => this.log.error(`founding ${remote.id}: couldn't schedule regular-price renewal: ${(e as Error).message}`));
         }
         await this.save(userId, { ...sub, plan, pendingPlan, status: remote.status, currentStart: toDate(remote.current_start) ?? sub.currentStart, currentEnd: toDate(remote.current_end) ?? sub.currentEnd });
       }

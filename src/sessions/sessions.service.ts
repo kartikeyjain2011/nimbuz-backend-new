@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PlanId } from '@prisma/client';
-import { PLANS, tier } from '../common/plans';
+import { current, PLANS, tier } from '../common/plans';
 import { GamesService } from '../games/games.service';
 import { StreamTokenService } from '../infra/stream-token.service';
 import { VmPoolService } from '../infra/vm-pool.service';
@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StatsService } from '../stats/stats.service';
 import { SubscriptionsService } from '../subscriptions/subscriptions.service';
 import { UsersService } from '../users/users.service';
+import { UsageService } from './usage.service';
 
 const AVG_SESSION_MIN = 45;
 const READY_TTL_MS = 2 * 60_000;
@@ -26,7 +27,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     private readonly subs: SubscriptionsService,
     private readonly stats: StatsService,
     private readonly users: UsersService,
+    private readonly usage: UsageService,
   ) {}
+
+  /** No queueing or starting once the month's gaming hours are used up. */
+  private async assertHoursLeft(userId: string, plan: PlanId) {
+    const u = await this.usage.usage(userId, plan);
+    if (u.remainingSeconds <= 0) {
+      throw new ForbiddenException({
+        code: 'HOURS_EXHAUSTED',
+        message: `You've used all ${PLANS[plan].hoursPerMonth} gaming hours for this month. They reset on ${new Date(u.resetsAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', timeZone: 'Asia/Kolkata' })}.`,
+        resetsAt: u.resetsAt,
+      });
+    }
+  }
 
   async regions() {
     const regions = await this.prisma.region.findMany({ where: { online: true }, orderBy: { name: 'asc' } });
@@ -44,8 +58,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     await this.users.ensure(userId);
     const [game, plan, region] = await Promise.all([this.games.get(slug), this.subs.plan(userId), this.prisma.region.findUnique({ where: { id: regionId } })]);
     if (!region?.online) throw new BadRequestException('Unknown or offline region');
-    if (!plan) throw new ForbiddenException({ code: 'NO_PLAN', message: 'Subscribe to start playing', requiredPlan: game.requiredPlan });
-    if (tier(plan) < tier(game.requiredPlan)) throw new ForbiddenException({ code: 'UPGRADE_REQUIRED', message: `${game.title} needs the ${PLANS[game.requiredPlan].name} plan`, requiredPlan: game.requiredPlan });
+    if (!plan) throw new ForbiddenException({ code: 'NO_PLAN', message: 'Subscribe to start playing', requiredPlan: current(game.requiredPlan) });
+    if (tier(plan) < tier(game.requiredPlan)) throw new ForbiddenException({ code: 'UPGRADE_REQUIRED', message: `${game.title} needs the ${PLANS[current(game.requiredPlan)].name} plan`, requiredPlan: current(game.requiredPlan) });
+    await this.assertHoursLeft(userId, plan);
 
     await this.prisma.queueEntry.updateMany({ where: { userId, status: { in: ['waiting', 'ready'] } }, data: { status: 'cancelled' } });
     const entry = await this.prisma.queueEntry.create({ data: { userId, gameSlug: game.slug, regionId, plan, priority: PLANS[plan].queuePriority } });
@@ -94,6 +109,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     const entry = await this.prisma.queueEntry.findUnique({ where: { id: queueId } });
     if (!entry || entry.userId !== userId) throw new NotFoundException('Queue entry not found');
     if (entry.status !== 'ready') throw new BadRequestException(`Queue entry is ${entry.status}, not ready`);
+    await this.assertHoursLeft(userId, entry.plan);
+    if (await this.prisma.playSession.count({ where: { userId, status: { in: ['starting', 'running'] } } })) {
+      throw new BadRequestException({ code: 'ALREADY_PLAYING', message: 'You already have a session running — end it first' });
+    }
 
     const caps = PLANS[entry.plan];
     const device = opts.device
@@ -119,10 +138,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           resolution: opts.resolution ?? caps.maxResolution,
           fps: Math.min(opts.fps ?? caps.maxFps, caps.maxFps),
           status: this.pool.enabled ? 'starting' : 'running',
+          runningAt: this.pool.enabled ? null : new Date(),
           deviceId: device?.id,
         },
       }),
     ]);
+    this.usage.notify(userId);
     if (session.status === 'starting') void this.boot(session.id, entry.regionId, entry.plan, userId);
     return this.get(userId, session.id);
   }
@@ -135,12 +156,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         where: { id: sessionId, status: 'starting' },
         data: {
           status: 'running',
+          runningAt: new Date(), // the hour meter starts now, not while the rig was booting
           vmName: vm.name,
           vmIp: vm.publicIp ?? vm.ip,
           vmNode: vm.node,
           streamUrl: this.tokens.directUrl({ ip: vm.ip, publicIp: vm.publicIp, vm: vm.name, region: regionId }),
         },
       });
+      this.usage.notify(userId);
       if (!r.count) {
         // user left (or the sweeper gave up) while the VM was booting
         this.log.warn(`session ${sessionId} ended during boot — releasing ${vm.name}`);
@@ -161,14 +184,24 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       });
       if (stuck.count) this.log.warn(`failed ${stuck.count} sessions stuck starting`);
       const stale = await this.prisma.playSession.findMany({ where: { status: 'running', startedAt: { lt: new Date(Date.now() - MAX_SESSION_MS) } }, select: { id: true, userId: true } });
-      for (const s of stale) await this.end(s.userId, s.id).catch((e) => this.log.error(`auto-end ${s.id}: ${(e as Error).message}`));
+      for (const s of stale) await this.end(s.userId, s.id, 'max_length').catch((e) => this.log.error(`auto-end ${s.id}: ${(e as Error).message}`));
+
+      // monthly hours: end running sessions whose player just ran out of time
+      const running = await this.prisma.playSession.findMany({ where: { status: 'running', runningAt: { not: null } }, select: { id: true, userId: true, plan: true } });
+      for (const s of running) {
+        const u = await this.usage.usage(s.userId, s.plan);
+        if (u.remainingSeconds > 0) continue;
+        this.log.log(`session ${s.id}: monthly hours used up — ending`);
+        await this.end(s.userId, s.id, 'quota').catch((e) => this.log.error(`quota-end ${s.id}: ${(e as Error).message}`));
+      }
     } catch (e) {
       this.log.error(`sweep failed: ${(e as Error).message}`);
     }
   }
 
   onModuleInit() {
-    this.sweeper = setInterval(() => void this.sweep(), 60_000);
+    // every 30s: a player who runs out of hours is disconnected within half a minute
+    this.sweeper = setInterval(() => void this.sweep(), 30_000);
   }
 
   onModuleDestroy() {
@@ -192,17 +225,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     return { ...s, stream };
   }
 
-  async end(userId: string, id: string) {
+  async end(userId: string, id: string, reason: 'user' | 'quota' | 'max_length' = 'user') {
     const session = await this.prisma.playSession.findUnique({ where: { id } });
     if (!session || session.userId !== userId) throw new NotFoundException('Session not found');
     if (session.status === 'ended' || session.status === 'failed') return session;
 
     const endedAt = new Date();
-    const minutes = Math.max(1, Math.round((endedAt.getTime() - session.startedAt.getTime()) / 60_000));
+    const minutes = Math.max(1, Math.round((endedAt.getTime() - (session.runningAt ?? session.startedAt).getTime()) / 60_000));
     // conditional so two concurrent "end" calls don't both count playtime
-    const r = await this.prisma.playSession.updateMany({ where: { id, status: { in: ['starting', 'running'] } }, data: { status: 'ended', endedAt } });
+    const r = await this.prisma.playSession.updateMany({ where: { id, status: { in: ['starting', 'running'] } }, data: { status: 'ended', endedAt, endReason: reason } });
     const ended = await this.prisma.playSession.findUniqueOrThrow({ where: { id } });
     if (!r.count) return ended;
+    this.usage.notify(userId);
     if (session.vmName) await this.pool.release(session.vmName).catch((e) => this.log.error(`release ${session.vmName} failed: ${(e as Error).message}`));
     if (session.status === 'starting') {
       await this.advance(session.regionId);

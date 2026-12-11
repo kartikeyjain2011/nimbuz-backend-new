@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PlanId } from '@prisma/client';
-import { cyclePrice, isMonths, PLANS, type Months } from '../common/plans';
+import { current, PLANS, price } from '../common/plans';
 import { inr, layout, MailService } from '../mail/mail.service';
 import { UsersService } from '../users/users.service';
 import { RazorpayService } from './razorpay.service';
@@ -39,26 +39,30 @@ export class PurchaseMailService {
     const to = await this.recipient(userId);
     if (!to) return;
     const payment = await this.razorpay.payment(paymentId).catch(() => null);
-    const amount = payment?.amount ?? (isMonths(sub.months) ? cyclePrice(sub.plan, sub.months as Months) * 100 : null);
+    const amount = payment?.amount ?? price(current(sub.plan), false).total * 100;
     const plan = PLANS[sub.plan];
+    const oneTime = sub.id.startsWith('order_');
     const rows: [string, string][] = [
-      ['Amount paid', amount != null ? inr(amount) : '—'],
-      ['Plan', `${plan.name} · ${cycle(sub.months)}`],
+      ['Amount paid', amount != null ? `${inr(amount)} (incl. 18% GST)` : '—'],
+      ['Plan', oneTime ? `${plan.name} · 1 year, one-time payment` : `${plan.name} · ${cycle(sub.months)}`],
       ['Payment ID', paymentId],
-      ['Subscription ID', sub.id],
+      [oneTime ? 'Order ID' : 'Subscription ID', sub.id],
       ...(payment?.method ? ([['Method', payment.method.toUpperCase()]] as [string, string][]) : []),
       ['Date', fmtDate(payment?.created_at ? new Date(payment.created_at * 1000) : new Date())],
-      ...(sub.currentEnd ? ([['Next renewal', fmtDay(sub.currentEnd)]] as [string, string][]) : []),
+      ...(sub.currentEnd ? ([[oneTime ? 'Access until' : 'Next renewal', fmtDay(sub.currentEnd)]] as [string, string][]) : []),
     ];
+    const until = sub.currentEnd ? fmtDay(sub.currentEnd) : null;
     await this.mail.sendOnce(`receipt:${paymentId}`, {
       to: to.email,
       subject: first ? `Welcome to Nimbus ${plan.name} — payment received` : `Your Nimbus ${plan.name} renewal receipt — ${amount != null ? inr(amount) : ''}`.trim(),
       html: layout(
         first ? `You're on ${plan.name}` : 'Renewal successful',
         rows,
-        first
-          ? `Hi ${to.name}, thanks for subscribing! Your ${plan.name} plan is active — ${plan.maxResolution} at up to ${plan.maxFps} FPS. Here's your receipt.`
-          : `Hi ${to.name}, your ${plan.name} plan has renewed. Here's your receipt.`,
+        oneTime
+          ? `Hi ${to.name}, thanks for your purchase! Your ${plan.name} plan is yours${until ? ` until ${until}` : ' for one year'} — ${plan.hoursPerMonth} gaming hours every month. This was a one-time payment: nothing will renew or be charged again. Here's your receipt.`
+          : first
+            ? `Hi ${to.name}, thanks for subscribing! Your ${plan.name} plan is active — ${plan.maxResolution} at up to ${plan.maxFps} FPS. Here's your receipt.`
+            : `Hi ${to.name}, your ${plan.name} plan has renewed. Here's your receipt.`,
         { label: first ? 'Start streaming' : 'Manage subscription', href: `${this.site}${first ? '/dashboard' : '/dashboard/subscription'}` },
       ),
       text: `Hi ${to.name}, ${first ? `your Nimbus ${plan.name} plan is active.` : `your Nimbus ${plan.name} plan renewed.`}\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}`,

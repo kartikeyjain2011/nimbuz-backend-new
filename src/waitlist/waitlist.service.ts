@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PlanId } from '@prisma/client';
-import { cyclePrice, isMonths, PLANS, type Months } from '../common/plans';
+import { current, PLANS, price } from '../common/plans';
 import { inr, layout, MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RazorpayService, type RzSubscription } from '../subscriptions/razorpay.service';
@@ -108,7 +108,7 @@ export class WaitlistService {
     const plan = remote.notes?.plan as PlanId;
     const months = Number(remote.notes?.months);
     const payment = paymentId ? await this.razorpay.payment(paymentId).catch(() => null) : null;
-    const amount = paymentId ? (payment?.amount ?? (isMonths(months) ? cyclePrice(plan, months as Months) * 100 : null)) : null;
+    const amount = paymentId ? (payment?.amount ?? price(current(plan), remote.notes?.founding === '1').total * 100) : null;
     const data = { email: user.email, plan, months, status: 'reserved' as const, razorpaySubscriptionId: remote.id, paymentId: paymentId ?? null, amount, failReason: null };
 
     // conditional on "not reserved yet" so the browser verify and the webhook can't both send the mails
