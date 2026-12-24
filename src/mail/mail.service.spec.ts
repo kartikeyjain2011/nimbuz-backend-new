@@ -7,7 +7,9 @@ type Row = { key: string; to: string; subject: string; html: string; text: strin
 /** In-memory MailLog with just enough of Prisma's semantics (conditional updateMany = lease). */
 function setup(send: () => Promise<void>) {
   const rows = new Map<string, Row>();
-  const matches = (r: Row, where: { key?: string; status?: string | { in: string[] }; nextAttemptAt?: { lte: Date } }) =>
+  type Where = { key?: string; status?: string | { in: string[] }; nextAttemptAt?: { lte: Date }; OR?: Where[] };
+  const matches = (r: Row, where: Where): boolean =>
+    (!where.OR || where.OR.some((w) => matches(r, w))) &&
     (!where.key || r.key === where.key) &&
     (!where.status || (typeof where.status === 'string' ? r.status === where.status : where.status.in.includes(r.status))) &&
     (!where.nextAttemptAt || r.nextAttemptAt <= where.nextAttemptAt.lte);
@@ -46,7 +48,7 @@ function setup(send: () => Promise<void>) {
   const metric = { inc: vi.fn(), set: vi.fn(), startTimer: () => () => 0 };
   const metrics = { mailQueued: metric, mailSent: metric, mailFailed: metric, mailSendSeconds: metric, mailOutboxPending: metric, mailOutboxDead: metric };
   const kafka = { enabled: false, running: false, start: vi.fn(), stop: vi.fn(), publish: vi.fn() };
-  const svc = new MailService(config, prisma as never, kafka as never, metrics as never);
+  const svc = new MailService(config, prisma as never, kafka as never, metrics as never, null as never);
   const transport = { name: 'smtp', send: vi.fn(send) };
   (svc as unknown as { transport: typeof transport }).transport = transport;
   return { svc, rows, transport };

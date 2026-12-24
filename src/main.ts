@@ -17,6 +17,13 @@ const prod = process.env.NODE_ENV === 'production';
 function checkEnv() {
   const required = ['DATABASE_URL', 'CLERK_SECRET_KEY', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET', 'STREAM_TOKEN_SECRET', 'INVENTORY_SECRET', 'CORS_ORIGINS'];
   const missing = required.filter((k) => !process.env[k]?.trim());
+  // purchase receipts / invoices must actually be sent in production, not just logged
+  const env = (k: string) => !!process.env[k]?.trim();
+  const transport = process.env.MAIL_TRANSPORT ?? (env('SMTP_HOST') ? 'smtp' : 'log');
+  if (transport === 'smtp' && !(env('SMTP_HOST') && env('SMTP_USER') && env('SMTP_PASS'))) missing.push('SMTP_HOST / SMTP_USER / SMTP_PASS');
+  else if (transport === 'oci-api' && !env('OCI_EMAIL_COMPARTMENT_ID')) missing.push('OCI_EMAIL_COMPARTMENT_ID');
+  else if (transport === 'log') missing.push('email setup (MAIL_TRANSPORT=smtp with SMTP_HOST/SMTP_USER/SMTP_PASS, or MAIL_TRANSPORT=oci-api)');
+  if (!env('MAIL_FROM')) missing.push('MAIL_FROM');
   const weak = ['STREAM_TOKEN_SECRET', 'INVENTORY_SECRET'].filter((k) => {
     const v = process.env[k] ?? '';
     return v && (v.length < 32 || /placeholder|change.?me/i.test(v));

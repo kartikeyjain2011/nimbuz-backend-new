@@ -1,7 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
+import { ClerkService } from '../auth/auth';
+import { InvoiceService } from '../invoices/invoice.service';
 import { ConfigService } from '@nestjs/config';
 import { PlanId } from '@prisma/client';
-import { current, PLANS, price } from '../common/plans';
+import { current, PLANS, price, TRIAL } from '../common/plans';
 import { inr, layout, MailService } from '../mail/mail.service';
 import { UsersService } from '../users/users.service';
 import { RazorpayService } from './razorpay.service';
@@ -23,35 +25,95 @@ export class PurchaseMailService {
     private readonly users: UsersService,
     private readonly razorpay: RazorpayService,
     private readonly config: ConfigService,
+    private readonly invoices: InvoiceService,
+    private readonly clerk: ClerkService,
   ) {}
+
+  private readonly log = new Logger(PurchaseMailService.name);
 
   private get site() {
     return (this.config.get<string>('SITE_URL') ?? (this.config.get<string>('CORS_ORIGINS') ?? 'http://localhost:3000').split(',')[0]).trim().replace(/\/$/, '');
   }
 
-  private async recipient(userId: string) {
-    const user = await this.users.ensure(userId).catch(() => null);
-    return user?.email ? { email: user.email, name: user.name?.split(' ')[0] ?? 'there' } : null;
+  /**
+   * The person who is buying right now: their current sign-in email + name from Clerk (not the copy saved at sign-up),
+   * falling back to the email they typed into Razorpay Checkout, then our stored copy.
+   */
+  private async buyer(userId: string, payment?: { email?: string; contact?: string } | null) {
+    const clerkUser = await Promise.resolve()
+      .then(() => this.clerk.client.users.getUser(userId))
+      .catch(() => null);
+    const primary = clerkUser?.emailAddresses.find((e) => e.id === clerkUser.primaryEmailAddressId)?.emailAddress ?? clerkUser?.emailAddresses[0]?.emailAddress;
+    const stored = primary ? null : await this.users.ensure(userId).catch(() => null);
+    const email = primary ?? (payment?.email && /@/.test(payment.email) && !/void@razorpay\.com$/i.test(payment.email) ? payment.email : undefined) ?? stored?.email ?? undefined;
+    const fullName = [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(' ') || clerkUser?.username || stored?.name || null;
+    const phone = payment?.contact || clerkUser?.phoneNumbers[0]?.phoneNumber || stored?.phone || null;
+    return email ? { email, name: fullName?.split(' ')[0] ?? 'there', fullName, phone } : null;
   }
 
-  /** A successful charge. `first` = the purchase itself (vs a renewal). */
-  async receipt(userId: string, sub: Sub, paymentId: string, first: boolean) {
-    const to = await this.recipient(userId);
-    if (!to) return;
+  private async recipient(userId: string) {
+    return this.buyer(userId);
+  }
+
+  /** A successful charge. `first` = the purchase itself (vs a renewal). One-time purchases get a GST invoice PDF attached. */
+  async receipt(userId: string, sub: Sub, paymentId: string, first: boolean, opts: { kind?: 'purchase' | 'upgrade' | 'trial' } = {}) {
+    const isTrial = opts.kind === 'trial';
     const payment = await this.razorpay.payment(paymentId).catch(() => null);
+    const to = await this.buyer(userId, payment);
+    if (!to) {
+      this.log.error(`receipt for ${paymentId}: no email address for buyer ${userId} — receipt not sent`);
+      return;
+    }
     const amount = payment?.amount ?? price(current(sub.plan), false).total * 100;
     const plan = PLANS[sub.plan];
     const oneTime = sub.id.startsWith('order_');
+    const invoice = oneTime
+      ? await this.invoices
+          .ensure({
+            userId,
+            orderId: sub.id,
+            paymentId,
+            plan: sub.plan,
+            kind: opts.kind ?? 'purchase',
+            totalPaise: amount,
+            billedName: to.fullName,
+            billedEmail: to.email,
+            billedPhone: to.phone,
+            paymentMethod: payment?.method,
+            validUntil: sub.currentEnd,
+          })
+          .catch((e) => {
+            this.log.error(`invoice for ${sub.id} failed: ${(e as Error).message}`);
+            return null;
+          })
+      : null;
     const rows: [string, string][] = [
+      ...(invoice ? ([['Invoice no.', invoice.number]] as [string, string][]) : []),
+      ['Billed to', to.fullName ? `${to.fullName} (${to.email})` : to.email],
       ['Amount paid', amount != null ? `${inr(amount)} (incl. 18% GST)` : '—'],
-      ['Plan', oneTime ? `${plan.name} · 1 year, one-time payment` : `${plan.name} · ${cycle(sub.months)}`],
+      ['Plan', isTrial ? `Trial · one ${TRIAL.minutes}-minute session` : oneTime ? `${plan.name} · 1 year, one-time payment` : `${plan.name} · ${cycle(sub.months)}`],
       ['Payment ID', paymentId],
       [oneTime ? 'Order ID' : 'Subscription ID', sub.id],
       ...(payment?.method ? ([['Method', payment.method.toUpperCase()]] as [string, string][]) : []),
       ['Date', fmtDate(payment?.created_at ? new Date(payment.created_at * 1000) : new Date())],
-      ...(sub.currentEnd ? ([[oneTime ? 'Access until' : 'Next renewal', fmtDay(sub.currentEnd)]] as [string, string][]) : []),
+      ...(sub.currentEnd ? ([[isTrial ? 'Use by' : oneTime ? 'Access until' : 'Next renewal', fmtDay(sub.currentEnd)]] as [string, string][]) : []),
     ];
     const until = sub.currentEnd ? fmtDay(sub.currentEnd) : null;
+    if (isTrial) {
+      await this.mail.sendOnce(`receipt:${paymentId}`, {
+        to: to.email,
+        subject: `Your Nimbus ${TRIAL.minutes}-minute trial — payment received`,
+        html: layout(
+          `Your ${TRIAL.minutes}-minute trial is ready`,
+          rows,
+          `Hi ${to.name}, thanks for trying Nimbus! Pick any game and play for ${TRIAL.minutes} minutes in the cloud${until ? ` — use your pass by ${until}` : ''}. The session ends automatically when the time is up. ${invoice ? 'Your GST tax invoice is attached.' : ''}`,
+          { label: 'Start my trial', href: `${this.site}/trial` },
+        ),
+        text: `Hi ${to.name}, your Nimbus ${TRIAL.minutes}-minute trial is ready. ${this.site}/trial\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}`,
+        ...(invoice && { attachments: [{ kind: 'invoice' as const, id: invoice.id }] }),
+      });
+      return;
+    }
     await this.mail.sendOnce(`receipt:${paymentId}`, {
       to: to.email,
       subject: first ? `Welcome to Nimbus ${plan.name} — payment received` : `Your Nimbus ${plan.name} renewal receipt — ${amount != null ? inr(amount) : ''}`.trim(),
@@ -59,13 +121,14 @@ export class PurchaseMailService {
         first ? `You're on ${plan.name}` : 'Renewal successful',
         rows,
         oneTime
-          ? `Hi ${to.name}, thanks for your purchase! Your ${plan.name} plan is yours${until ? ` until ${until}` : ' for one year'} — ${plan.hoursPerMonth} gaming hours every month. This was a one-time payment: nothing will renew or be charged again. Here's your receipt.`
+          ? `Hi ${to.name}, thanks for your purchase! Your ${plan.name} plan is yours${until ? ` until ${until}` : ' for one year'} — ${plan.hoursPerMonth} gaming hours every month. This was a one-time payment: nothing will renew or be charged again. ${invoice ? 'Your GST tax invoice is attached as a PDF.' : "Here's your receipt."}`
           : first
             ? `Hi ${to.name}, thanks for subscribing! Your ${plan.name} plan is active — ${plan.maxResolution} at up to ${plan.maxFps} FPS. Here's your receipt.`
             : `Hi ${to.name}, your ${plan.name} plan has renewed. Here's your receipt.`,
         { label: first ? 'Start streaming' : 'Manage subscription', href: `${this.site}${first ? '/dashboard' : '/dashboard/subscription'}` },
       ),
       text: `Hi ${to.name}, ${first ? `your Nimbus ${plan.name} plan is active.` : `your Nimbus ${plan.name} plan renewed.`}\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}`,
+      ...(invoice && { attachments: [{ kind: 'invoice' as const, id: invoice.id }] }),
     });
   }
 

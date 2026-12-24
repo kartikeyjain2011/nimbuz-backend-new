@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, Post, Query, Req, type RawBodyRequest } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, NotFoundException, Param, Post, Query, Req, Res, type RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PlanId } from '@prisma/client';
 import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { WaitlistService } from '../waitlist/waitlist.service';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
+import { InvoiceService } from '../invoices/invoice.service';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
-import { activePlan } from '../common/plans';
+import { activePlan, TRIAL, trialPrice } from '../common/plans';
 import { TurnstileService } from '../common/turnstile.service';
 
 /** The browser's IP: the website forwards it as x-nimbus-client-ip (its own server calls us); else the proxy chain. */
@@ -15,6 +17,7 @@ const clientIp = (req: Request) => (req.headers['x-nimbus-client-ip'] as string 
 import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService, type RzSubscription } from './razorpay.service';
 import { SubscriptionsService } from './subscriptions.service';
+import { TrialService } from './trial.service';
 
 class CheckoutDto {
   @IsIn(['standard', 'performance']) plan!: PlanId;
@@ -62,6 +65,33 @@ class WaitlistFailedDto {
 /** Waitlist reserve() input for the plan the user already holds (works for one-time orders and legacy subscriptions). */
 const heldPlan = (userId: string, sub: { razorpaySubscriptionId: string; plan: PlanId; months: number; founding: boolean }) =>
   ({ id: sub.razorpaySubscriptionId, plan_id: '', status: 'active', notes: { userId, plan: sub.plan, months: String(sub.months), ...(sub.founding && { founding: '1' }) } }) as RzSubscription;
+
+/** ₹99 trial pack: one 10-minute session. Pay with Razorpay Checkout, then verify via POST /v1/subscription/verify. */
+@ApiTags('trial')
+@ApiBearerAuth()
+@Controller('trial')
+export class TrialController {
+  constructor(private readonly trial: TrialService) {}
+
+  /** The caller's trial pass (if any), price and whether it can start a session now. */
+  @Get()
+  status(@CurrentUser() { userId }: AuthUser) {
+    return this.trial.status(userId);
+  }
+
+  /** Public: price and length, for the /trial page before sign-in. */
+  @Public()
+  @Get('info')
+  info() {
+    return { price: trialPrice(), minutes: TRIAL.minutes, validDays: TRIAL.validDays };
+  }
+
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  @Post('checkout')
+  checkout(@CurrentUser() { userId }: AuthUser) {
+    return this.trial.checkout(userId);
+  }
+}
 
 @ApiTags('waitlist')
 @ApiBearerAuth()
@@ -119,6 +149,7 @@ export class WaitlistController {
   }
 
   /** Already paying for a plan → reserve a spot with it, no second payment. */
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @Post('claim')
   async claim(@CurrentUser() { userId }: AuthUser, @Body() dto: ClaimDto, @Req() req: Request) {
     await this.turnstile.assertHuman(dto.turnstileToken, clientIp(req));
@@ -128,6 +159,7 @@ export class WaitlistController {
   }
 
   /** Checkout reported a failed / abandoned payment → record it and send the failure mail. */
+  @Throttle({ default: { ttl: 60_000, limit: 20 } })
   @Post('failed')
   @HttpCode(200)
   async failed(@CurrentUser() { userId }: AuthUser, @Body() dto: WaitlistFailedDto) {
@@ -168,6 +200,7 @@ export class SubscriptionsController {
     private readonly razorpay: RazorpayService,
     private readonly turnstile: TurnstileService,
     private readonly config: ConfigService,
+    private readonly invoices: InvoiceService,
   ) {}
 
   /** Public: yearly prices (with GST) and how many founding spots are left. */
@@ -184,11 +217,30 @@ export class SubscriptionsController {
     return sub && { ...sub, playable: activePlan(sub) !== null };
   }
 
+  /** The caller's GST invoices (newest first). */
+  @Get('subscription/invoices')
+  invoiceList(@CurrentUser() { userId }: AuthUser) {
+    return this.invoices.forUser(userId);
+  }
+
+  /** Download one of the caller's invoices as a PDF. */
+  @Get('subscription/invoices/:id/pdf')
+  async invoicePdf(@CurrentUser() { userId }: AuthUser, @Param('id') id: string, @Res() res: Response) {
+    const inv = await this.invoices.get(id).catch(() => null);
+    if (!inv || inv.userId !== userId) throw new NotFoundException('Invoice not found');
+    const pdf = await this.invoices.render(inv);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Nimbus-Invoice-${inv.number.replace(/\//g, '-')}.pdf"`);
+    res.send(pdf);
+  }
+
   @Get('subscription/payments')
   payments(@CurrentUser() { userId }: AuthUser) {
     return this.subs.payments(userId);
   }
 
+  // a real buyer opens checkout a handful of times; bots hammering it get a 429
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @Post('subscription/checkout')
   async checkout(@CurrentUser() { userId }: AuthUser, @Body() dto: CheckoutDto, @Req() req: Request) {
     if (dto.waitlist) await this.turnstile.assertHuman(dto.turnstileToken, clientIp(req));
@@ -205,6 +257,7 @@ export class SubscriptionsController {
   }
 
   /** Checkout reported a failed payment → "payment failed" email (skipped if it actually went through). */
+  @Throttle({ default: { ttl: 60_000, limit: 20 } })
   @Post('subscription/failed')
   @HttpCode(200)
   failed(@CurrentUser() { userId }: AuthUser, @Body() dto: PlanFailedDto) {
@@ -234,8 +287,8 @@ export class SubscriptionsController {
 
 @Global()
 @Module({
-  controllers: [SubscriptionsController, WaitlistController],
-  providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService],
-  exports: [SubscriptionsService],
+  controllers: [SubscriptionsController, WaitlistController, TrialController],
+  providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService, TrialService],
+  exports: [SubscriptionsService, TrialService],
 })
 export class SubscriptionsModule {}

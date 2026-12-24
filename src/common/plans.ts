@@ -7,6 +7,8 @@ type PlanInfo = { name: string; queuePriority: number; maxResolution: string; ma
 export const PLANS: Record<PlanId, PlanInfo> = {
   standard: { name: 'Standard', queuePriority: 0, maxResolution: '1080p', maxFps: 60, hoursPerMonth: 100 },
   performance: { name: 'Performance', queuePriority: 20, maxResolution: '2160p', maxFps: 240, hoursPerMonth: 100 },
+  // ₹99 trial pass: one 10-minute session (not monthly hours — see TRIAL)
+  trial: { name: 'Trial', queuePriority: 0, maxResolution: '1080p', maxFps: 60, hoursPerMonth: 0 },
   // retired
   basic: { name: 'Basic', queuePriority: 0, maxResolution: '1080p', maxFps: 60, hoursPerMonth: 100 },
   pro: { name: 'Pro', queuePriority: 10, maxResolution: '1440p', maxFps: 120, hoursPerMonth: 100 },
@@ -34,14 +36,30 @@ export function price(plan: ActivePlanId, founding: boolean) {
 }
 
 /** Plans compare by what they unlock; retired plans map onto the current two. */
-const RANK: Record<PlanId, number> = { basic: 0, standard: 0, pro: 1, premium: 1, ultimate: 1, performance: 1 };
+const RANK: Record<PlanId, number> = { basic: 0, standard: 0, trial: 0, pro: 1, premium: 1, ultimate: 1, performance: 1 };
+
+/** ₹99 trial pack: one session of `minutes`, Standard-tier games, usable within `validDays`, served by its own queue. */
+export const TRIAL = {
+  priceTotal: Number(process.env.TRIAL_PRICE ?? 99), // rupees, GST included
+  minutes: Number(process.env.TRIAL_MINUTES ?? 10),
+  validDays: Number(process.env.TRIAL_VALID_DAYS ?? 30),
+  /** at most this many trial sessions at once, so trials never crowd out paying players */
+  maxConcurrent: Number(process.env.TRIAL_MAX_CONCURRENT ?? 2),
+};
+
+/** Trial price split into taxable value + GST (the ₹99 is GST-inclusive). */
+export function trialPrice() {
+  const total = TRIAL.priceTotal;
+  const base = Math.round((total / (1 + GST_RATE)) * 100) / 100;
+  return { base, gst: Math.round((total - base) * 100) / 100, total };
+}
 export const tier = (p: PlanId) => RANK[p];
 
 /** The current plan equivalent of any plan id (e.g. a game that needed "pro" now needs Performance). */
 export const current = (p: PlanId): ActivePlanId => (RANK[p] >= 1 ? 'performance' : 'standard');
 
 /** VM pool tier labels, lowest first. */
-export const PLAN_ORDER: PlanId[] = ['basic', 'standard', 'pro', 'performance', 'premium', 'ultimate'];
+export const PLAN_ORDER: PlanId[] = ['basic', 'standard', 'trial', 'pro', 'performance', 'premium', 'ultimate'];
 
 /** Only yearly billing is sold now; older subscriptions may still have 1/3/6 months. */
 export const BILLING_MONTHS = 12;

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { monthWindow, playedSeconds } from './usage.service';
+import { monthKey, monthWindow, playedSeconds } from './usage.service';
+
+describe('monthKey', () => {
+  it('labels the IST month', () => {
+    expect(monthKey(monthWindow(new Date('2026-12-31T20:00:00Z')).start)).toBe('2027-01'); // 1 Jan 01:30 IST
+    expect(monthKey(monthWindow(new Date('2026-12-10T08:00:00Z')).start)).toBe('2026-12');
+  });
+});
 
 describe('monthly hours window (IST)', () => {
   it('resets at midnight IST on the 1st, not UTC', () => {

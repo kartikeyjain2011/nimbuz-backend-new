@@ -28,11 +28,13 @@ if ($Install) {
   [Environment]::SetEnvironmentVariable('NIMBUS_API_URL', $Api, 'Machine')
   [Environment]::SetEnvironmentVariable('NIMBUS_INVENTORY_SECRET', $Secret, 'Machine')
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$target`""
-  $trigger = New-ScheduledTaskTrigger -AtStartup
-  $trigger.Delay = 'PT1M' # give NVMesh / the games disk a minute to come online
+  $atBoot = New-ScheduledTaskTrigger -AtStartup
+  $atBoot.Delay = 'PT1M' # give NVMesh / the games disk a minute to come online
+  # and every hour after that, so games installed or removed later show up on the website by themselves
+  $hourly = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1)
   $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 2)
-  Register-ScheduledTask -TaskName 'Nimbus Inventory' -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-  Write-Host 'Installed scheduled task "Nimbus Inventory" (runs at startup).'
+  Register-ScheduledTask -TaskName 'Nimbus Inventory' -Action $action -Trigger @($atBoot, $hourly) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+  Write-Host 'Installed scheduled task "Nimbus Inventory" (runs at startup and every hour).'
   exit 0
 }
 

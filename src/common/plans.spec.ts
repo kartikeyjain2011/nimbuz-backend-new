@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activePlan, current, price, tier } from './plans';
+import { activePlan, current, price, tier, trialPrice } from './plans';
 
 const future = new Date(Date.now() + 86_400_000);
 const past = new Date(Date.now() - 86_400_000);
@@ -13,6 +13,12 @@ describe('pricing', () => {
   it('regular prices after the founding spots are gone are 25% higher', () => {
     expect(price('standard', false)).toEqual({ base: 4999, gst: 899.82, total: 5899 });
     expect(price('performance', false)).toEqual({ base: 9499, gst: 1709.82, total: 11209 });
+  });
+
+  it('the ₹99 trial is GST-inclusive and only covers Standard-tier games', () => {
+    expect(trialPrice()).toEqual({ base: 83.9, gst: 15.1, total: 99 });
+    expect(tier('trial')).toBe(tier('standard'));
+    expect(tier('trial')).toBeLessThan(tier('performance'));
   });
 
   it('retired plans map onto the two current plans', () => {

@@ -1,8 +1,11 @@
 import { EmailDPClient } from 'oci-emaildataplane';
+import { SubmitRawEmailRequest } from 'oci-emaildataplane/lib/request';
 import { createTransport, type Transporter } from 'nodemailer';
+import MailComposer from 'nodemailer/lib/mail-composer';
 import { ociAuth, ociRegion } from '../oci/oci-auth';
 
-export type OutgoingMail = { to: string; subject: string; html: string; text: string; messageId: string };
+export type MailAttachment = { filename: string; content: Buffer; contentType: string };
+export type OutgoingMail = { to: string; subject: string; html: string; text: string; messageId: string; attachments?: MailAttachment[] };
 
 export interface MailTransport {
   readonly name: string;
@@ -37,7 +40,16 @@ export class SmtpTransport implements MailTransport {
     });
   }
   async send(m: OutgoingMail) {
-    await this.t.sendMail({ from: this.from, to: m.to, subject: m.subject, html: m.html, text: m.text, messageId: `<${m.messageId}>`, replyTo: process.env.MAIL_REPLY_TO || undefined });
+    await this.t.sendMail({
+      from: this.from,
+      to: m.to,
+      subject: m.subject,
+      html: m.html,
+      text: m.text,
+      messageId: `<${m.messageId}>`,
+      replyTo: process.env.MAIL_REPLY_TO || undefined,
+      attachments: m.attachments,
+    });
   }
   close() {
     this.t.close();
@@ -67,6 +79,23 @@ export class OciApiTransport implements MailTransport {
   }
   async send(m: OutgoingMail) {
     const sender = parseFrom(this.from);
+    if (m.attachments?.length) {
+      // the JSON submit API has no attachments: build the full MIME message and use the raw endpoint
+      const raw = await new MailComposer({
+        from: this.from,
+        to: m.to,
+        subject: m.subject,
+        html: m.html,
+        text: m.text,
+        messageId: `<${m.messageId}>`,
+        replyTo: process.env.MAIL_REPLY_TO || undefined,
+        attachments: m.attachments,
+      })
+        .compile()
+        .build();
+      await (await this.dp()).submitRawEmail({ contentType: SubmitRawEmailRequest.ContentType.MessageRfc822, compartmentId: this.compartmentId, sender: sender.email, recipients: [m.to], rawMessage: raw });
+      return;
+    }
     const replyTo = process.env.MAIL_REPLY_TO ? [parseFrom(process.env.MAIL_REPLY_TO)] : undefined;
     await (await this.dp()).submitEmail({
       submitEmailDetails: {

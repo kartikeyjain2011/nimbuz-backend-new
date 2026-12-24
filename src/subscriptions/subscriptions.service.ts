@@ -6,8 +6,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
 import { WaitlistService } from '../waitlist/waitlist.service';
 import { MetricsService } from '../metrics/metrics.service';
+import { RedisService } from '../redis/redis.service';
+import { TrialService } from './trial.service';
 import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService, type RzOrder, type RzPayment, type RzSubscription } from './razorpay.service';
+
+const PRICING_CACHE_KEY = 'nimbus:pricing';
 
 /** One-time plans give this many days of access from the payment date. */
 const ACCESS_DAYS = 365;
@@ -27,6 +31,8 @@ export class SubscriptionsService {
     private readonly waitlist: WaitlistService,
     private readonly mails: PurchaseMailService,
     private readonly metrics: MetricsService,
+    private readonly redis: RedisService,
+    private readonly trial: TrialService,
   ) {}
 
   /** Mirror to Clerk publicMetadata so the website can gate play without calling the API. */
@@ -87,8 +93,15 @@ export class SubscriptionsService {
     return this.save(userId, { ...sub, plan, pendingPlan, status: remote.status, currentStart: toDate(remote.current_start) ?? sub.currentStart, currentEnd });
   }
 
-  /** Founding spots left (first FOUNDING_LIMIT paid subscriptions across both plans) and current prices. */
-  async pricing() {
+  /**
+   * Founding spots left (first FOUNDING_LIMIT paid subscriptions across both plans) and current prices.
+   * Every page view asks for this, so it's cached in Redis for 30s and dropped whenever a purchase is activated.
+   */
+  pricing() {
+    return this.redis.cached(PRICING_CACHE_KEY, 30, () => this.computePricing());
+  }
+
+  private async computePricing() {
     const taken = await this.prisma.subscription.count({ where: { founding: true, status: { notIn: ['created', 'authenticated'] } } });
     const remaining = Math.max(0, FOUNDING_LIMIT - taken);
     const founding = remaining > 0;
@@ -153,13 +166,38 @@ export class SubscriptionsService {
       await new Promise((r) => setTimeout(r, 1500));
       payment = await this.razorpay.payment(paymentId);
     }
-    if (payment.status !== 'captured') throw new BadRequestException("Your bank hasn't confirmed the payment yet — we'll email you as soon as it does");
+    if (payment.status !== 'captured') {
+      // don't depend on the webhook alone: keep checking in the background and activate + email once captured
+      void this.recheckOrder(userId, orderId, paymentId);
+      throw new BadRequestException("Your bank hasn't confirmed the payment yet — we'll activate your plan and email you as soon as it does");
+    }
     const result = await this.activateOrder(userId, order, paymentId);
     return result;
   }
 
+  /** Poll a payment that wasn't captured at checkout time (UPI / net-banking can take minutes). */
+  private async recheckOrder(userId: string, orderId: string, paymentId: string) {
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 30_000));
+      try {
+        const p = await this.razorpay.payment(paymentId);
+        if (p.status === 'failed') return;
+        if (p.status === 'authorized') await this.razorpay.capture(paymentId, p.amount).catch(() => {});
+        if (p.status === 'captured' || (await this.razorpay.fetchOrder(orderId)).status === 'paid') {
+          await this.activateOrder(userId, await this.razorpay.fetchOrder(orderId), paymentId);
+          this.log.log(`order ${orderId} confirmed after checkout — plan activated, receipt sent`);
+          return;
+        }
+      } catch (e) {
+        this.log.warn(`recheck ${orderId}: ${(e as Error).message}`);
+      }
+    }
+    this.log.warn(`order ${orderId}: payment ${paymentId} still not captured after 15 minutes`);
+  }
+
   /** Grant (or extend, for upgrades) one year of access for a paid order. Safe to call twice (browser + webhook). */
   private async activateOrder(userId: string, order: RzOrder, paymentId: string) {
+    if (order.notes?.kind === 'trial') return this.trial.activate(userId, order, paymentId); // ₹99 trial pass, not a plan
     await this.users.ensure(userId);
     const notes = order.notes ?? {};
     const plan = notes.plan as PlanId;
@@ -184,12 +222,18 @@ export class SubscriptionsService {
         founding: upgrade ? previous!.founding : founding,
       });
       this.metrics.payments.inc({ outcome: 'charged', plan });
+      await this.redis.del(PRICING_CACHE_KEY); // a founding spot may just have been used
+      // an upgrade keeps the same waitlist spot, now on the higher plan
+      if (upgrade) await this.prisma.waitlistEntry.updateMany({ where: { userId, status: { in: ['reserved', 'approved'] } }, data: { plan } });
       this.log.log(`one-time ${notes.kind ?? 'purchase'} ${order.id}: ${plan} for ${userId} until ${sub.currentEnd?.toISOString()}`);
     }
 
+    // receipt (with the GST invoice PDF) first: it claims the receipt key, so the waitlist only adds its confirmation
+    await this.mails
+      .receipt(userId, this.mailSub(sub!), paymentId, true, { kind: notes.kind === 'upgrade' ? 'upgrade' : 'purchase' })
+      .catch((e) => this.log.error(`receipt mail for ${order.id}: ${(e as Error).message}`));
     const asRemote = { id: order.id, plan_id: '', status: 'active', notes } as RzSubscription;
     const waitlist = notes.waitlist === '1' ? await this.waitlist.reserve(userId, asRemote, paymentId) : null;
-    await this.mails.receipt(userId, this.mailSub(sub!), paymentId, true).catch((e) => this.log.warn(`receipt mail: ${(e as Error).message}`));
     return { ...sub!, waitlist };
   }
 

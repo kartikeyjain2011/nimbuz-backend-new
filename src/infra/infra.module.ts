@@ -4,14 +4,20 @@ import { InventoryService, type InventoryReportBody } from './inventory.service'
 import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PlanId } from '@prisma/client';
-import { IsEnum, IsIP, IsOptional, IsString } from 'class-validator';
+import { IsEmail, IsEnum, IsIP, IsOptional, IsString } from 'class-validator';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
+import { MailService } from '../mail/mail.service';
+import { InventoryPullerService } from './inventory-puller.service';
 import { KubeService } from './kube.service';
 import { StreamTokenService } from './stream-token.service';
 import { ANN, LABEL, PUBLIC_IP_ANNOTATION, VmPoolService } from './vm-pool.service';
 
 class VerifyTokenDto {
   @IsString() token!: string;
+}
+
+class MailTestDto {
+  @IsEmail() to!: string;
 }
 
 class VerifyNameDto {
@@ -36,6 +42,8 @@ export class InfraController {
     private readonly tokens: StreamTokenService,
     private readonly config: ConfigService,
     private readonly inventoryService: InventoryService,
+    private readonly puller: InventoryPullerService,
+    private readonly mail: MailService,
   ) {}
 
   private admin(userId: string) {
@@ -111,11 +119,37 @@ export class InfraController {
     return this.inventoryService.ingest(req.body as InventoryReportBody);
   }
 
+  /** Admin: fetch installed games from every configured rig now (normally runs in the background on a timer). */
+  @Post('inventory/refresh')
+  @HttpCode(200)
+  async refreshInventory(@CurrentUser() { userId }: AuthUser) {
+    this.admin(userId);
+    if (!this.puller.enabled) return { enabled: false, hint: 'Set INVENTORY_PULL_TARGETS, or install the push agent on the VM (report-inventory.ps1 -Install)' };
+    return { enabled: true, results: await this.puller.pullAll() };
+  }
+
   /** Admin: last inventory reports. */
   @Get('inventory')
-  reports(@CurrentUser() { userId }: AuthUser) {
+  async reports(@CurrentUser() { userId }: AuthUser) {
     this.admin(userId);
-    return this.inventoryService.latest();
+    return { reports: await this.inventoryService.latest(), backgroundFetch: { enabled: this.puller.enabled, last: this.puller.last } };
+  }
+
+  /** Admin: is email working? Transport, queue counts, last sent mail and recent errors. */
+  @Get('mail/status')
+  mailStatus(@CurrentUser() { userId }: AuthUser) {
+    this.admin(userId);
+    return this.mail.status();
+  }
+
+  /** Admin: send a test email (goes through the outbox like a real receipt). */
+  @Post('mail/test')
+  @HttpCode(200)
+  async mailTest(@CurrentUser() { userId }: AuthUser, @Body() dto: MailTestDto) {
+    this.admin(userId);
+    const key = `test:${Date.now()}`;
+    await this.mail.sendOnce(key, { to: dto.to, subject: 'Nimbus test email', html: '<p>If you can read this, Nimbus email delivery is working.</p>', text: 'If you can read this, Nimbus email delivery is working.' });
+    return { key, status: await this.mail.status() };
   }
 
   /** Lets the streaming agent validate a token server-side if it doesn't hold the secret. */
@@ -128,5 +162,9 @@ export class InfraController {
 }
 
 @Global()
-@Module({ controllers: [InfraController], providers: [KubeService, VmPoolService, StreamTokenService, InventoryService], exports: [KubeService, VmPoolService, StreamTokenService] })
+@Module({
+  controllers: [InfraController],
+  providers: [KubeService, VmPoolService, StreamTokenService, InventoryService, InventoryPullerService],
+  exports: [KubeService, VmPoolService, StreamTokenService],
+})
 export class InfraModule {}

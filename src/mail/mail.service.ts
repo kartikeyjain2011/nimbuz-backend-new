@@ -3,9 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import { MetricsService } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailKafka } from './mail.kafka';
+import { InvoiceService } from '../invoices/invoice.service';
 import { OciApiTransport, SmtpTransport, type MailTransport } from './mail.transport';
 
-export type Mail = { to: string; subject: string; html: string; text: string };
+/** Files rendered when the mail is actually sent (so retries and Kafka redeliveries always carry them). */
+export type MailFile = { kind: 'invoice'; id: string };
+export type Mail = { to: string; subject: string; html: string; text: string; attachments?: MailFile[] };
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 export const inr = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: paise % 100 ? 2 : 0 })}`;
@@ -58,6 +61,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly kafka: MailKafka,
     private readonly metrics: MetricsService,
+    private readonly invoices: InvoiceService,
   ) {
     this.from = config.get<string>('MAIL_FROM') ?? 'Nimbus <info@playnimbuz.com>';
     const mode = config.get<string>('MAIL_TRANSPORT') ?? (config.get('SMTP_HOST') ? 'smtp' : 'log');
@@ -88,7 +92,9 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
   /** Queue a mail unless one with this key already exists. Returns false for duplicates. */
   async sendOnce(key: string, mail: Mail): Promise<boolean> {
     try {
-      await this.prisma.mailLog.create({ data: { key, to: mail.to, subject: mail.subject, html: mail.html, text: mail.text, status: 'pending' } });
+      await this.prisma.mailLog.create({
+        data: { key, to: mail.to, subject: mail.subject, html: mail.html, text: mail.text, status: 'pending', ...(mail.attachments?.length && { attachments: mail.attachments }) },
+      });
     } catch {
       return false;
     }
@@ -100,23 +106,54 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
   /** Hand a queued mail to Kafka, or deliver it now. */
   private async dispatch(key: string) {
     if (this.kafka.running) {
+      // mark it queued *before* publishing: the consumer can receive the message within milliseconds
+      const marked = await this.prisma.mailLog.updateMany({ where: { key, status: 'pending' }, data: { status: 'queued', nextAttemptAt: new Date(Date.now() + KAFKA_REDELIVER_MS) } });
+      if (!marked.count) return; // already sent / being sent
       try {
         await this.kafka.publish(key);
-        await this.prisma.mailLog.updateMany({ where: { key, status: 'pending' }, data: { status: 'queued', nextAttemptAt: new Date(Date.now() + KAFKA_REDELIVER_MS) } });
         return;
       } catch (e) {
         this.log.warn(`Kafka publish failed for ${key}, delivering directly: ${(e as Error).message}`);
+        await this.prisma.mailLog.updateMany({ where: { key, status: 'queued' }, data: { status: 'pending', nextAttemptAt: new Date() } });
       }
     }
     await this.deliver(key);
   }
 
+  private async renderAttachments(files: MailFile[]) {
+    return Promise.all(
+      files.map(async (f) => {
+        const inv = await this.invoices.get(f.id);
+        return { filename: `Nimbus-Invoice-${inv.number.replace(/\//g, '-')}.pdf`, content: await this.invoices.render(inv), contentType: 'application/pdf' };
+      }),
+    );
+  }
+
+  /** Transport, queue health and recent failures — for diagnosing "emails aren't arriving" on a live server. */
+  async status() {
+    const [byStatus, failures, lastSent] = await Promise.all([
+      this.prisma.mailLog.groupBy({ by: ['status'], _count: true }),
+      this.prisma.mailLog.findMany({ where: { status: { in: ['pending', 'dead'] }, lastError: { not: null } }, orderBy: { updatedAt: 'desc' }, take: 10, select: { key: true, to: true, subject: true, status: true, attempts: true, lastError: true, updatedAt: true } }),
+      this.prisma.mailLog.findFirst({ where: { status: 'sent' }, orderBy: { sentAt: 'desc' }, select: { subject: true, to: true, sentAt: true, lastError: true } }),
+    ]);
+    return {
+      transport: this.transport?.name ?? 'none — emails are only logged (set MAIL_TRANSPORT + SMTP_* or OCI_EMAIL_COMPARTMENT_ID)',
+      from: this.from,
+      kafka: this.kafka.enabled ? (this.kafka.running ? 'running' : 'configured but not connected') : 'off',
+      counts: Object.fromEntries(byStatus.map((s) => [s.status, s._count])),
+      lastSent,
+      recentFailures: failures,
+    };
+  }
+
   /** Send one outbox row (lease → send → mark). Safe to call any number of times for the same key. */
   async deliver(key: string) {
     const now = new Date();
+    // claim it: a due "pending" row, or any "queued" row (handed to Kafka — its consumer delivers it right away).
+    // The claim flips it to pending with a lease, so a duplicate Kafka delivery or a second worker can't send it again.
     const lease = await this.prisma.mailLog.updateMany({
-      where: { key, status: { in: ['pending', 'queued'] }, nextAttemptAt: { lte: now } },
-      data: { nextAttemptAt: new Date(now.getTime() + LEASE_MS) },
+      where: { key, OR: [{ status: 'pending', nextAttemptAt: { lte: now } }, { status: 'queued' }] },
+      data: { status: 'pending', nextAttemptAt: new Date(now.getTime() + LEASE_MS) },
     });
     if (!lease.count) return; // already sent, dead, or another worker holds it
     const row = await this.prisma.mailLog.findUniqueOrThrow({ where: { key } });
@@ -130,7 +167,8 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
     const stop = this.metrics.mailSendSeconds.startTimer({ transport: this.transport.name });
     try {
       const domain = this.from.match(/@([^>\s]+)/)?.[1] ?? 'playnimbuz.com';
-      await this.transport.send({ to: row.to, subject: row.subject, html: row.html, text: row.text, messageId: `${key.replace(/[^\w.-]/g, '-')}@${domain}` });
+      const attachments = await this.renderAttachments((row.attachments as MailFile[] | null) ?? []);
+      await this.transport.send({ to: row.to, subject: row.subject, html: row.html, text: row.text, messageId: `${key.replace(/[^\w.-]/g, '-')}@${domain}`, attachments });
       await this.prisma.mailLog.update({ where: { key }, data: { status: 'sent', sentAt: new Date(), attempts: { increment: 1 }, lastError: null } });
       this.metrics.mailSent.inc({ transport: this.transport.name });
     } catch (e) {

@@ -14,6 +14,8 @@ COPY --from=build /app/package*.json /app/prisma.config.ts ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/dist ./dist
+# uploaded to the rigs by the background game-inventory fetch
+COPY deploy/agent ./deploy/agent
 USER node
 EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD wget -qO- http://127.0.0.1:4000/health || exit 1

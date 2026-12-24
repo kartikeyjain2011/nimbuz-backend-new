@@ -35,10 +35,27 @@ function setup() {
   };
   const razorpay = { payment: vi.fn(async () => ({ id: 'pay_1', amount: 149900, currency: 'INR', status: 'captured', method: 'upi', created_at: 1_765_000_000 })) };
   const config = { get: () => undefined } as unknown as ConfigService;
-  const clerk = { client: { users: { updateUserMetadata: vi.fn(async () => ({})) } } };
+  let clerkEmail: string | null = 'buyer.now@example.com';
+  const clerk = {
+    client: {
+      users: {
+        updateUserMetadata: vi.fn(async () => ({})),
+        getUser: vi.fn(async () => ({
+          primaryEmailAddressId: 'e1',
+          emailAddresses: clerkEmail ? [{ id: 'e1', emailAddress: clerkEmail }] : [],
+          firstName: 'Asha',
+          lastName: 'K',
+          username: null,
+          phoneNumbers: [],
+        })),
+      },
+    },
+    setEmail: (e: string | null) => (clerkEmail = e),
+  };
   const metrics = { waitlist: { inc: vi.fn() } };
   const svc = new WaitlistService(prisma as never, users as never, mail as never, razorpay as never, config, clerk as never, metrics as never);
-  return { svc, sent, row: () => row, mail, users, razorpay, config };
+  const invoices = { ensure: vi.fn(async (i: { orderId: string }) => ({ id: 'inv_1', number: 'NB/2026-27/000001', orderId: i.orderId })) };
+  return { svc, sent, row: () => row, mail, users, razorpay, config, clerk, invoices };
 }
 
 const remote = { id: 'sub_1', plan_id: 'plan_x', status: 'active', notes: { userId: 'u1', plan: 'pro', months: '1' } };
@@ -46,7 +63,7 @@ const remote = { id: 'sub_1', plan_id: 'plan_x', status: 'active', notes: { user
 describe('purchase receipts', () => {
   it('a waitlist purchase gets one receipt, not a waitlist one and a plan one', async () => {
     const ctx = setup();
-    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config);
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config, ctx.invoices as never, ctx.clerk as never);
     await ctx.svc.reserve('u1', remote, 'pay_1');
     await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true);
     expect(ctx.sent.filter((m) => /Payment received|Welcome/.test(m.subject))).toHaveLength(1);
@@ -54,11 +71,35 @@ describe('purchase receipts', () => {
 
   it('first charge says welcome, renewals say renewal, each payment mailed once', async () => {
     const ctx = setup();
-    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config);
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config, ctx.invoices as never, ctx.clerk as never);
     await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true);
     await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_1', true); // webhook after browser verify
     await purchase.receipt('u1', { id: 'sub_1', plan: 'pro', months: 1 }, 'pay_2', false);
     expect(ctx.sent.map((m) => m.subject)).toEqual(['Welcome to Nimbus Pro — payment received', 'Your Nimbus Pro renewal receipt — ₹1,499']);
+  });
+});
+
+describe('receipt recipient', () => {
+  it('goes to the buyer’s current sign-in email, with the invoice attached and billed to them', async () => {
+    const ctx = setup();
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config, ctx.invoices as never, ctx.clerk as never);
+    await purchase.receipt('u1', { id: 'order_1', plan: 'standard', months: 12, currentEnd: new Date('2027-12-12') }, 'pay_9', true);
+    const mail = ctx.sent.at(-1)! as typeof ctx.sent[number] & { attachments?: { kind: string; id: string }[] };
+    expect(mail.to).toBe('buyer.now@example.com'); // not the stale copy saved at sign-up (gamer@example.com)
+    expect(mail.attachments).toEqual([{ kind: 'invoice', id: 'inv_1' }]);
+    expect(mail.html).toContain('NB/2026-27/000001');
+    expect(mail.html).toContain('Asha K (buyer.now@example.com)');
+    expect(ctx.invoices.ensure).toHaveBeenCalledWith(expect.objectContaining({ billedEmail: 'buyer.now@example.com', billedName: 'Asha K', orderId: 'order_1' }));
+  });
+
+  it('falls back to the email typed into Razorpay Checkout when the account has none', async () => {
+    const ctx = setup();
+    ctx.clerk.setEmail(null);
+    ctx.razorpay.payment.mockResolvedValueOnce({ id: 'pay_10', amount: 471900, currency: 'INR', status: 'captured', method: 'upi', created_at: 1_765_000_000, email: 'typed@checkout.in', contact: '+919999999999' } as never);
+    const purchase = new PurchaseMailService(ctx.mail as never, ctx.users as never, ctx.razorpay as never, ctx.config, ctx.invoices as never, ctx.clerk as never);
+    ctx.users.ensure.mockResolvedValueOnce({ email: null, name: null } as never);
+    await purchase.receipt('u1', { id: 'order_2', plan: 'standard', months: 12 }, 'pay_10', true);
+    expect(ctx.sent.at(-1)!.to).toBe('typed@checkout.in');
   });
 });
 

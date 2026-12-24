@@ -85,7 +85,8 @@ export class RazorpayService {
   }
 
   fetch = (id: string) => this.rz<RzSubscription>(`/subscriptions/${id}`);
-  payment = (id: string) => this.rz<{ id: string; amount: number; currency: string; status: string; method?: string; created_at?: number }>(`/payments/${id}`);
+  /** email / contact are what the buyer entered in Razorpay Checkout. */
+  payment = (id: string) => this.rz<{ id: string; amount: number; currency: string; status: string; method?: string; created_at?: number; email?: string; contact?: string }>(`/payments/${id}`);
   cancel = (id: string, atCycleEnd: boolean) => this.rz<RzSubscription>(`/subscriptions/${id}/cancel`, 'POST', { cancel_at_cycle_end: atCycleEnd ? 1 : 0 });
 
   /** Switch the plan / price from the next renewal (downgrades, and founding → regular price after year one). */

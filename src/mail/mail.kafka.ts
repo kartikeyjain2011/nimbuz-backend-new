@@ -44,6 +44,7 @@ export class MailKafka {
 
   async start(handle: (key: string) => Promise<void>) {
     const kafka = this.client();
+    await this.ensureTopic(kafka);
     this.producer = kafka.producer({ kafkaJS: { idempotent: true, acks: -1 } });
     await this.producer.connect();
     this.consumer = kafka.consumer({ kafkaJS: { groupId: this.config.get<string>('KAFKA_GROUP_ID') ?? 'nimbus-mail', fromBeginning: false } });
@@ -57,6 +58,21 @@ export class MailKafka {
     });
     this.running = true;
     this.log.log(`Kafka mail relay on topic ${this.topic}`);
+  }
+
+  /** Confluent Cloud doesn't auto-create topics: create the mail topic on first start (no-op if it exists). */
+  private async ensureTopic(kafka: KafkaJS.Kafka) {
+    const admin = kafka.admin();
+    await admin.connect();
+    try {
+      const existing = await admin.listTopics();
+      if (!existing.includes(this.topic)) {
+        await admin.createTopics({ topics: [{ topic: this.topic, numPartitions: 3 }] });
+        this.log.log(`created Kafka topic ${this.topic}`);
+      }
+    } finally {
+      await admin.disconnect().catch(() => {});
+    }
   }
 
   async publish(key: string) {

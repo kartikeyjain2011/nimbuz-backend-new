@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, HttpCode, Module, Param, Post, Sse } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsOptional, IsString, ValidateNested } from 'class-validator';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { StatsModule } from '../stats/stats.module';
 import { SessionsService } from './sessions.service';
@@ -10,6 +10,8 @@ import { UsageService } from './usage.service';
 class JoinQueueDto {
   @IsString() game!: string;
   @IsString() region!: string;
+  /** true = join the separate trial queue with a ₹99 trial pass */
+  @IsOptional() @IsBoolean() trial?: boolean;
 }
 
 class DeviceDto {
@@ -43,7 +45,7 @@ export class SessionsController {
 
   @Post('queue')
   join(@CurrentUser() { userId }: AuthUser, @Body() dto: JoinQueueDto) {
-    return this.sessions.join(userId, dto.game, dto.region);
+    return this.sessions.join(userId, dto.game, dto.region, { trial: dto.trial });
   }
 
   @Get('queue/:id')
@@ -81,6 +83,12 @@ export class SessionsController {
   @Get('usage')
   usage(@CurrentUser() { userId }: AuthUser) {
     return this.usageService.usage(userId);
+  }
+
+  /** Stored gaming time per month (newest first): plan, hours included, used, remaining, sessions. */
+  @Get('usage/history')
+  usageHistory(@CurrentUser() { userId }: AuthUser) {
+    return this.usageService.history(userId);
   }
 
   /** Same as GET /usage, pushed live as server-sent events (text/event-stream). */
