@@ -1,5 +1,6 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { PlanId, Prisma, Subscription } from '@prisma/client';
+import { ActivityLog, type NewActivity } from '../activity/activity-log.service';
 import { ClerkService } from '../auth/auth';
 import { ACTIVE_PLANS, activePlan, FOUNDING_LIMIT, GST_RATE, isActivePlan, PLANS, price, tier, type Months } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
@@ -33,6 +34,7 @@ export class SubscriptionsService {
     private readonly metrics: MetricsService,
     private readonly redis: RedisService,
     private readonly trial: TrialService,
+    private readonly events: ActivityLog,
   ) {}
 
   /** Mirror to Clerk publicMetadata so the website can gate play without calling the API. */
@@ -49,8 +51,12 @@ export class SubscriptionsService {
     await this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { subscription } }).catch((e) => this.log.warn(`Clerk mirror failed: ${e.message}`));
   }
 
-  private async save(userId: string, data: Omit<Prisma.SubscriptionUncheckedCreateInput, 'userId'>) {
-    const sub = await this.prisma.subscription.upsert({ where: { userId }, create: { userId, ...data }, update: data });
+  private async save(userId: string, data: Omit<Prisma.SubscriptionUncheckedCreateInput, 'userId'>, events: NewActivity[] = []) {
+    const sub = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.subscription.upsert({ where: { userId }, create: { userId, ...data }, update: data });
+      await this.events.add(tx, events);
+      return saved;
+    });
     await this.mirror(userId, sub);
     return sub;
   }
@@ -156,15 +162,22 @@ export class SubscriptionsService {
 
   /** Browser checkout succeeded: verify the signature, make sure the money was captured, then grant the year. */
   async verifyOrder(userId: string, orderId: string, paymentId: string, signature: string) {
-    if (!this.razorpay.verifyOrderSignature(orderId, paymentId, signature)) throw new BadRequestException('Payment verification failed');
-    const order = await this.razorpay.fetchOrder(orderId);
+    if (!this.razorpay.verifyOrderSignature(orderId, paymentId, signature)) {
+      await this.events.suspicious({ type: 'tamper.bad_signature', userId, reason: 'checkout' }, userId);
+      throw new BadRequestException('Payment verification failed');
+    }
+    // from here on the customer has paid: if Razorpay can't confirm it now, they must not think it failed and pay again
+    const [order, paid] = await Promise.all([this.razorpay.fetchOrder(orderId), this.razorpay.payment(paymentId)]).catch(() => {
+      void this.recheckOrder(userId, orderId, paymentId);
+      throw new ServiceUnavailableException({ code: 'PAYMENT_CONFIRMING', message: "Your payment went through, but it isn't confirmed yet. Please don't pay again: we'll activate it and email you as soon as it is." });
+    });
     if (order.notes?.userId !== userId) throw new ForbiddenException('This payment does not belong to this account');
-    let payment = await this.razorpay.payment(paymentId);
+    let payment = paid;
     if ((payment as RzPayment).order_id && (payment as RzPayment).order_id !== orderId) throw new BadRequestException('Payment does not match the order');
     if (payment.status === 'authorized') payment = await this.razorpay.capture(paymentId, payment.amount).catch(() => payment);
     for (let i = 0; i < 5 && payment.status !== 'captured'; i++) {
       await new Promise((r) => setTimeout(r, 1500));
-      payment = await this.razorpay.payment(paymentId);
+      payment = await this.razorpay.payment(paymentId).catch(() => payment);
     }
     if (payment.status !== 'captured') {
       // don't depend on the webhook alone: keep checking in the background and activate + email once captured
@@ -183,8 +196,10 @@ export class SubscriptionsService {
         const p = await this.razorpay.payment(paymentId);
         if (p.status === 'failed') return;
         if (p.status === 'authorized') await this.razorpay.capture(paymentId, p.amount).catch(() => {});
-        if (p.status === 'captured' || (await this.razorpay.fetchOrder(orderId)).status === 'paid') {
-          await this.activateOrder(userId, await this.razorpay.fetchOrder(orderId), paymentId);
+        const order = await this.razorpay.fetchOrder(orderId);
+        if (order.notes?.userId !== userId) return this.log.error(`order ${orderId} doesn't belong to ${userId}`);
+        if (p.status === 'captured' || order.status === 'paid') {
+          await this.activateOrder(userId, order, paymentId);
           this.log.log(`order ${orderId} confirmed after checkout — plan activated, receipt sent`);
           return;
         }
@@ -210,17 +225,23 @@ export class SubscriptionsService {
       if (previous && !isOrder(previous.razorpaySubscriptionId)) await this.razorpay.cancel(previous.razorpaySubscriptionId, false).catch(() => {});
       const upgrade = notes.kind === 'upgrade' && previous?.currentEnd && previous.currentEnd > new Date();
       const now = new Date();
-      sub = await this.save(userId, {
-        razorpaySubscriptionId: order.id,
-        plan,
-        months: 12,
-        status: 'active',
-        currentStart: upgrade ? previous!.currentStart : now,
-        currentEnd: upgrade ? previous!.currentEnd : new Date(now.getTime() + ACCESS_DAYS * 86_400_000),
-        pendingPlan: null,
-        cancelAtEnd: true, // one-time: nothing renews
-        founding: upgrade ? previous!.founding : founding,
-      });
+      const currentEnd = upgrade ? previous.currentEnd : new Date(now.getTime() + ACCESS_DAYS * 86_400_000);
+      const paid = { type: upgrade ? 'subscription.upgraded' : previous?.currentEnd ? 'subscription.renewed' : 'subscription.charged', paymentId, plan, currentEnd, amountPaise: order.amount_paid || order.amount } as const;
+      sub = await this.save(
+        userId,
+        {
+          razorpaySubscriptionId: order.id,
+          plan,
+          months: 12,
+          status: 'active',
+          currentStart: upgrade ? previous.currentStart : now,
+          currentEnd,
+          pendingPlan: null,
+          cancelAtEnd: true, // one-time: nothing renews
+          founding: upgrade ? previous.founding : founding,
+        },
+        [await this.paid(userId, paid)],
+      );
       this.metrics.payments.inc({ outcome: 'charged', plan });
       await this.redis.del(PRICING_CACHE_KEY); // a founding spot may just have been used
       // an upgrade keeps the same waitlist spot, now on the higher plan
@@ -269,6 +290,7 @@ export class SubscriptionsService {
       if (remote.status === 'active') return { ok: true, charged: true };
     }
     this.metrics.payments.inc({ outcome: 'failed', plan: dto.plan });
+    await this.notPaid(userId, dto.plan, dto.reason, dto.paymentId ?? dto.subscriptionId);
     await this.mails.failed(userId, dto);
     return { ok: true, charged: false };
   }
@@ -371,6 +393,7 @@ export class SubscriptionsService {
         const reason = orderPayment.error_description ?? 'Payment failed';
         const plan = order.notes?.plan as PlanId;
         if (order.notes?.waitlist === '1') await this.waitlist.fail(userId, { reason, plan, months: 12, subscriptionId: order.id, paymentId: orderPayment.id });
+        await this.notPaid(userId, plan, reason, orderPayment.id);
         await this.mails.failed(userId, { plan, months: 12, reason, subscriptionId: order.id, paymentId: orderPayment.id });
       }
       return { ok: true };
@@ -426,13 +449,32 @@ export class SubscriptionsService {
       const latest = await this.current(userId);
       const mailSub = latest && latest.razorpaySubscriptionId === remote.id ? this.mailSub(latest) : { id: remote.id, plan: remote.notes.plan as PlanId, months: Number(remote.notes.months), currentEnd: toDate(remote.current_end) };
       const renewal = (remote.paid_count ?? 0) > 1;
-      if (body.event === 'subscription.charged' && payment?.status === 'captured') await this.mails.receipt(userId, mailSub, payment.id, !renewal);
-      else if (body.event === 'payment.failed') {
+      if (body.event === 'subscription.charged' && payment?.status === 'captured') {
+        await this.mails.receipt(userId, mailSub, payment.id, !renewal);
+        await this.events.record([await this.paid(userId, { type: renewal ? 'subscription.renewed' : 'subscription.charged', paymentId: payment.id, plan: mailSub.plan, currentEnd: mailSub.currentEnd, amountPaise: payment.amount })]);
+      } else if (body.event === 'payment.failed') {
         const reason = (payment as { error_description?: string } | undefined)?.error_description ?? 'Payment failed';
+        await this.notPaid(userId, mailSub.plan, reason, payment?.id ?? remote.id);
         await this.mails.failed(userId, { plan: mailSub.plan, months: mailSub.months, reason, subscriptionId: remote.id, paymentId: payment?.id, renewal: (remote.paid_count ?? 0) > 0 });
       } else if (body.event === 'subscription.halted') await this.mails.halted(userId, mailSub);
     }
     return { ok: true };
+  }
+
+  /** A captured payment for the log. The payment's id keeps the browser and the webhook from writing it twice. */
+  private async paid(userId: string, p: { type: 'subscription.charged' | 'subscription.renewed' | 'subscription.upgraded'; paymentId: string; plan: PlanId; currentEnd: Date | null; amountPaise: number }): Promise<NewActivity> {
+    const month = await this.prisma.monthlyUsage.findFirst({ where: { userId, periodEnd: { gt: new Date() } } });
+    return {
+      type: p.type,
+      userId,
+      sourceId: `pay:${p.paymentId}`,
+      data: { plan: p.plan, amountPaise: p.amountPaise, paidUntil: p.currentEnd?.toISOString() ?? null, usedSecondsThisMonth: month?.usedSeconds ?? 0 },
+    };
+  }
+
+  /** A payment that didn't go through, once per attempt. Razorpay's reason is a plain sentence without card details. */
+  private notPaid(userId: string, plan: PlanId, reason: string, id: string | undefined) {
+    return this.events.record([{ type: 'payment.failed', userId, reason: reason.slice(0, 200), sourceId: id ? `not-paid:${id}` : null, data: { plan } }]);
   }
 
   payments(userId: string) {

@@ -1,5 +1,8 @@
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  // unique indexes over some rows only, e.g. "one live session per player". The conditions are worded the way Postgres
+  // stores them; any other wording makes `prisma migrate dev` drop and recreate the index every time.
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -9,15 +12,17 @@ datasource db {
 // ─── Users (mirrors Clerk; Clerk stays the source of truth for identity) ──────
 
 model User {
-  id          String   @id // Clerk user id (user_xxx)
-  email       String?  @unique
+  id          String    @id // Clerk user id (user_xxx)
+  email       String?   @unique
   name        String?
   username    String?
   imageUrl    String?
   phone       String?
-  dateOfBirth DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  dateOfBirth DateTime? @db.Date
+  /// not a customer: left out of the traffic numbers. Set by itself for test addresses (see the traffic migration)
+  isTest      Boolean  @default(false)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
 
   subscription Subscription?
   library      LibraryItem[]
@@ -30,6 +35,49 @@ model User {
   waitlist     WaitlistEntry?
   usage        MonthlyUsage[]
   trials       TrialPass[]
+  invoices     Invoice[]
+  events       PlayEvent[]
+  stores       StoreAccount[]
+  owned        OwnershipCheck[]
+  visits       StoreVisit[]
+}
+
+/// A store account the player proved is theirs, on the store's own sign-in page. Never a password or a token.
+model StoreAccount {
+  id         String       @id @default(cuid())
+  userId     String
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  launcher   GameLauncher
+  /// the store's public account number
+  externalId String
+  name       String?
+  linkedAt   DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@unique([userId, launcher])
+  @@unique([launcher, externalId])
+}
+
+/// The last time a store said that this player owns a game. A "no" is never kept.
+model OwnershipCheck {
+  userId    String
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  launcher  GameLauncher
+  productId String
+  /// library (Steam told us), launcher (the store's launcher did, at the sign-in), or free: nothing to own
+  how       String
+  checkedAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, launcher, productId])
+}
+
+/// A store whose launcher told us everything the account owns, and when.
+model StoreVisit {
+  userId   String
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  launcher GameLauncher
+  at       DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, launcher])
 }
 
 // ─── Billing ─────────────────────────────────────────────────────────────────
@@ -53,14 +101,16 @@ model Subscription {
   plan                   PlanId
   months                 Int
   status                 String // created | authenticated | active | pending | halted | cancelled | completed | expired
-  currentStart           DateTime?
-  currentEnd             DateTime?
+  currentStart           DateTime? @db.Timestamptz(3)
+  currentEnd             DateTime? @db.Timestamptz(3)
   pendingPlan            PlanId?
   cancelAtEnd            Boolean   @default(false)
   /// bought at the founding price (first FOUNDING_LIMIT customers); renews at the regular price
   founding               Boolean   @default(false)
-  createdAt              DateTime  @default(now())
-  updatedAt              DateTime  @updatedAt
+  createdAt              DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@index([currentEnd])
 }
 
 enum MailStatus {
@@ -80,13 +130,13 @@ model MailLog {
   text          String     @default("")
   status        MailStatus @default(sent)
   attempts      Int        @default(0)
-  nextAttemptAt DateTime   @default(now())
+  nextAttemptAt DateTime   @default(now()) @db.Timestamptz(3)
   lastError     String?
   /// files generated at send time, e.g. [{ "kind": "invoice", "id": "<invoice id>" }]
   attachments   Json?
-  sentAt        DateTime?
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @default(now()) @updatedAt
+  sentAt        DateTime?  @db.Timestamptz(3)
+  createdAt     DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime   @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@index([status, nextAttemptAt])
 }
@@ -94,22 +144,22 @@ model MailLog {
 /// Gaming time per user per calendar month (IST). Recomputed from PlaySession rows, so it never drifts from what
 /// was actually played; kept current while sessions run and when they end.
 model MonthlyUsage {
-  id             String    @id @default(cuid())
-  userId         String
-  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id            String    @id @default(cuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// "2026-12" — the IST calendar month
-  month          String
-  periodStart    DateTime
-  periodEnd      DateTime
+  month         String
+  periodStart   DateTime  @db.Timestamptz(3)
+  periodEnd     DateTime  @db.Timestamptz(3)
   /// plan held when the month's usage was last recorded, and its included hours
-  plan           PlanId?
-  limitSeconds   Int       @default(0)
-  usedSeconds    Int       @default(0)
-  sessionCount   Int       @default(0)
-  firstPlayedAt  DateTime?
-  lastPlayedAt   DateTime?
-  updatedAt      DateTime  @updatedAt
-  createdAt      DateTime  @default(now())
+  plan          PlanId?
+  limitSeconds  Int       @default(0)
+  usedSeconds   Int       @default(0)
+  sessionCount  Int       @default(0)
+  firstPlayedAt DateTime? @db.Timestamptz(3)
+  lastPlayedAt  DateTime? @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
 
   @@unique([userId, month])
   @@index([month])
@@ -117,26 +167,28 @@ model MonthlyUsage {
 
 /// GST tax invoice for a one-time plan purchase (one per Razorpay order). The PDF is rendered from this row.
 model Invoice {
-  id          String   @id @default(cuid())
+  id            String    @id @default(cuid())
   /// running number across all invoices; `number` is the printed invoice no. (NB/2026-27/000001)
-  seq         Int      @unique @default(autoincrement())
-  number      String   @unique
-  userId      String
-  orderId     String   @unique
-  paymentId   String
-  plan        PlanId
-  kind        String // purchase | upgrade
-  description String
-  billedName  String?
-  billedEmail String?
-  billedPhone String?
+  seq           Int       @unique @default(autoincrement())
+  number        String    @unique
+  /// null once the account is deleted: a tax invoice has to be kept
+  userId        String?
+  user          User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  orderId       String    @unique
+  paymentId     String
+  plan          PlanId
+  kind          String // purchase | upgrade
+  description   String
+  billedName    String?
+  billedEmail   String?
+  billedPhone   String?
   /// amounts in paise: total = taxable + gst
-  total       Int
-  taxable     Int
-  gst         Int
+  total         Int
+  taxable       Int
+  gst           Int
   paymentMethod String?
-  validUntil  DateTime?
-  issuedAt    DateTime @default(now())
+  validUntil    DateTime? @db.Timestamptz(3)
+  issuedAt      DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([userId])
 }
@@ -162,37 +214,53 @@ model WaitlistEntry {
   paymentId              String?
   amount                 Int? // paise
   failReason             String?
-  approvedAt             DateTime?
-  createdAt              DateTime       @default(now())
-  updatedAt              DateTime       @updatedAt
+  approvedAt             DateTime?      @db.Timestamptz(3)
+  createdAt              DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime       @updatedAt @db.Timestamptz(3)
 }
 
 model Payment {
   id                     String   @id // razorpay payment id
-  userId                 String
-  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// null once the account is deleted: the money still has to add up
+  userId                 String?
+  user                   User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
   razorpaySubscriptionId String?
   amount                 Int // paise
   currency               String   @default("INR")
   status                 String
   method                 String?
-  createdAt              DateTime @default(now())
+  createdAt              DateTime @default(now()) @db.Timestamptz(3)
 
   @@index([userId])
 }
 
 /// Each inventory report a rig sends (what's installed on the NVMesh game library).
 model InventoryReport {
-  id         String   @id @default(cuid())
-  vm         String
-  drive      String?
-  gameCount  Int
-  matched    Int
-  created    Int
-  payload    Json
-  receivedAt DateTime @default(now())
+  id           String      @id @default(cuid())
+  vm           String
+  drive        String?
+  volumeId     String?
+  volume       GameVolume? @relation(fields: [volumeId], references: [id], onDelete: SetNull)
+  /// applied | held (much was gone at once: nothing changed until a second scan says the same) | outdated
+  status       String      @default("applied")
+  /// when the machine looked, on its own clock
+  collectedAt  DateTime?   @db.Timestamptz(3)
+  gameCount    Int
+  matched      Int
+  created      Int
+  /// installs that were there before and aren't any more
+  missing      Int         @default(0)
+  /// launchers whose records couldn't be read; what they had stays as it was
+  failedStores String[]    @default([])
+  /// folders on the library that no launcher claims: [{ path, sizeBytes, why }]
+  unclaimed    Json        @default("[]")
+  /// the same content has the same hash
+  hash         String?
+  payload      Json
+  receivedAt   DateTime    @default(now()) @db.Timestamptz(3)
 
   @@index([vm, receivedAt])
+  @@index([volumeId, receivedAt])
 }
 
 /// Every Razorpay webhook we receive, for idempotency and auditing.
@@ -200,17 +268,17 @@ model WebhookEvent {
   id         String   @id // x-razorpay-event-id
   event      String
   payload    Json
-  receivedAt DateTime @default(now())
+  receivedAt DateTime @default(now()) @db.Timestamptz(3)
 }
 
 // ─── Catalog ─────────────────────────────────────────────────────────────────
 
 model Game {
-  slug         String   @id
+  slug         String    @id
   title        String
-  rawgId       Int?     @unique
+  rawgId       Int?      @unique
   steamAppId   Int?
-  requiredPlan PlanId   @default(basic)
+  requiredPlan PlanId    @default(basic)
   poster       String?
   backdrop     String?
   logo         String?
@@ -223,56 +291,276 @@ model Game {
   rating       Float?
   ratingsCount Int?
   metacritic   Int?
-  releasedAt   DateTime?
+  releasedAt   DateTime? @db.Timestamptz(3)
   esrb         String?
   screenshots  String[]
-  featured     Boolean  @default(false)
-  syncedAt     DateTime?
+  featured     Boolean   @default(false)
+  syncedAt     DateTime? @db.Timestamptz(3)
 
-  // Installed on the NVMesh game library (reported by the rig, see deploy/agent)
+  // Installed on the NVMesh game library. A summary of the best row in GameInstall, kept by InventoryService
   installed       Boolean   @default(false)
-  launcher        String? // steam | epic | gog
-  launcherId      String? // steam appid, epic AppName, gog productId
+  launcher        String? // GameLauncher
+  launcherId      String? // steam appid, epic AppName, otherwise the product id
   installDir      String?
+  /// Windows image name the rig should be running for this game, when we know it. Empty means we cannot call a mismatch.
+  executable      String?
   installBytes    BigInt?
-  inventorySeenAt DateTime?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  inventorySeenAt DateTime? @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
 
   library      LibraryItem[]
   sessions     PlaySession[]
   queue        QueueEntry[]
   achievements Achievement[]
+  installs     GameInstall[]
+
+  @@index([installed], where: raw("installed"), map: "Game_installed_idx")
 }
 
 model LibraryItem {
-  userId     String
-  gameSlug   String
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  game       Game     @relation(fields: [gameSlug], references: [slug], onDelete: Cascade)
-  favorite   Boolean  @default(false)
-  hidden     Boolean  @default(false)
-  addedAt    DateTime @default(now())
-  lastPlayed DateTime?
-  playtimeMinutes Int @default(0)
-  progress   Int      @default(0) // 0–100
+  userId          String
+  gameSlug        String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game            Game      @relation(fields: [gameSlug], references: [slug], onDelete: Cascade)
+  favorite        Boolean   @default(false)
+  hidden          Boolean   @default(false)
+  addedAt         DateTime  @default(now()) @db.Timestamptz(3)
+  lastPlayed      DateTime? @db.Timestamptz(3)
+  playtimeMinutes Int       @default(0)
+  progress        Int       @default(0) // 0–100
 
   @@id([userId, gameSlug])
   @@index([userId, addedAt])
+  @@index([gameSlug])
+}
+
+// ─── Game library: what is installed, and how it is started ──────────────────
+
+enum GameLauncher {
+  steam
+  epic
+  ubisoft
+  ea
+}
+
+enum InstallStatus {
+  ready // complete, and its launcher works: players can start it
+  blocked // complete, but a launcher it needs is missing or broken on the machine
+  incomplete // a download that never finished
+  missing // it was on the library and isn't any more
+}
+
+enum InstallKind {
+  game
+  demo
+  addon // belongs to another game, can't be started by itself
+  extra // soundtracks, art books, mod tools
+  test // public test servers
+}
+
+/// A disk with games on it. The serial number is the same on every machine it is attached or cloned to; its drive letter isn't.
+model GameVolume {
+  id          String            @id // disk serial number, NIMBUSGAME
+  label       String?
+  fileSystem  String?
+  sizeBytes   BigInt?
+  freeBytes   BigInt?
+  firstSeenAt DateTime          @default(now()) @db.Timestamptz(3)
+  lastSeenAt  DateTime          @default(now()) @db.Timestamptz(3)
+  mounts      GameVolumeMount[]
+  installs    GameInstall[]
+  reports     InventoryReport[]
+}
+
+/// Which machine has which library, and under which letter.
+model GameVolumeMount {
+  rigName    String
+  volumeId   String
+  volume     GameVolume @relation(fields: [volumeId], references: [id], onDelete: Cascade)
+  letter     String // "F"
+  lastSeenAt DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@id([rigName, volumeId])
+  @@index([volumeId])
+}
+
+/// One installed copy of a game: the same game from Steam and from Ubisoft Connect is one Game with two of these.
+model GameInstall {
+  id             String        @id @default(cuid())
+  volumeId       String
+  volume         GameVolume    @relation(fields: [volumeId], references: [id])
+  /// empty while a person has to say which game it is
+  gameSlug       String?
+  game           Game?         @relation(fields: [gameSlug], references: [slug])
+  launcher       GameLauncher
+  /// steam: app id · epic: catalog item id · ubisoft: game id · ea: content id
+  productId      String
+  /// epic only: namespace and app name, which its link needs too
+  namespace      String        @default("")
+  appName        String        @default("")
+  /// as the launcher writes it
+  title          String
+  kind           InstallKind   @default(game)
+  /// opens the game in its launcher; built from the ids, never typed in. Empty for what can't be started
+  launchLink     String?
+  /// from the root of the library, without a drive letter
+  path           String
+  program        String?
+  version        String?
+  sizeBytes      BigInt?
+  status         InstallStatus
+  /// why it isn't ready, in words
+  problem        String?
+  /// other launchers it hands over to: ea, ubisoft, rockstar
+  needs          String[]      @default([])
+  /// how the game was found: steam_id | title | new | person
+  matchedBy      String?
+  /// set when a person should look: conflict (same title, other Steam id) | same_family (another edition exists)
+  review         String?
+  similar        String[]      @default([])
+  firstSeenAt    DateTime      @default(now()) @db.Timestamptz(3)
+  lastSeenAt     DateTime      @default(now()) @db.Timestamptz(3)
+  missingSince   DateTime?     @db.Timestamptz(3)
+  /// it was really started and stayed open; and the program that ran
+  lastLaunchedAt DateTime?     @db.Timestamptz(3)
+  seenProgram    String?
+  updatedAt      DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
+  launches       GameLaunch[]
+
+  @@unique([volumeId, launcher, namespace, productId])
+  @@index([gameSlug, status])
+  @@index([review], where: raw("review IS NOT NULL"), map: "GameInstall_to_review")
+}
+
+enum LaunchState {
+  queued // waits for the player's first picture
+  opening
+  sign_in
+  starting
+  running
+  closed // it ran, and the player closed it
+  failed
+}
+
+/// Opening the chosen game in one session: what was asked for, and what really started.
+model GameLaunch {
+  id            String      @id @default(cuid())
+  sessionId     String      @unique
+  session       PlaySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  installId     String
+  install       GameInstall @relation(fields: [installId], references: [id])
+  rigName       String
+  state         LaunchState @default(queued)
+  /// why it failed, see launch.rules.ts
+  reason        String?
+  /// 1, and one more each time it was opened again
+  attempt       Int         @default(1)
+  /// the machine was told to open it, and when it was asked for again
+  openedAt      DateTime?   @db.Timestamptz(3)
+  reopenedAt    DateTime?   @db.Timestamptz(3)
+  signInSince   DateTime?   @db.Timestamptz(3)
+  signInSeconds Int         @default(0)
+  /// the game ran for the first time in this session, and the program that did
+  runningAt     DateTime?   @db.Timestamptz(3)
+  program       String?
+  /// the lock on the machine was broken (desktop, rules or a forbidden program): the session ends
+  brokenAt      DateTime? @db.Timestamptz(3)
+  brokenWhy     String?
+  /// another game from the library that ran instead: its program, and its title when we know it
+  otherProgram  String?
+  otherTitle    String?
+  /// the launcher said that someone is signed in. Every session starts signed out, so it's this player
+  signedInAt    DateTime? @db.Timestamptz(3)
+  /// that account's launcher started the game itself: it checked the licence. We never see the account
+  ownedAt       DateTime? @db.Timestamptz(3)
+  /// the store said that the signed-in account owns the game; the game itself starts after this
+  verifiedAt    DateTime? @db.Timestamptz(3)
+  /// the store waits for the player: agreement | setup | question
+  asks          String?
+  /// the launcher's full list of owned games was taken over in this session
+  libraryAt     DateTime? @db.Timestamptz(3)
+  /// the player closed it; the session ends right after
+  closedAt      DateTime? @db.Timestamptz(3)
+  /// other games that were stopped, and the last one's title
+  blocked       Int       @default(0)
+  blockedTitle  String?
+  /// the machine last said how it's going
+  reportedAt    DateTime?   @db.Timestamptz(3)
+  /// after the session: what it had opened is closed again
+  cleanedAt     DateTime?   @db.Timestamptz(3)
+  requestedAt   DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime    @default(now()) @updatedAt @db.Timestamptz(3)
+
+  @@index([rigName], where: raw("\"cleanedAt\" IS NULL"), map: "GameLaunch_open")
+  @@index([installId])
 }
 
 // ─── Cloud gaming ────────────────────────────────────────────────────────────
 
 model Region {
-  id        String  @id // e.g. "mumbai"
-  name      String
-  country   String
-  flag      String?
-  capacity  Int     @default(50)
-  online    Boolean @default(true)
+  id       String  @id // e.g. "mumbai"
+  name     String
+  country  String
+  flag     String?
+  /// never more sessions at once than this, however many machines there are
+  capacity Int     @default(50)
+  online   Boolean @default(true)
+  /// a URL answered from this region; the browser times it to show a real ping (null = none shown)
+  pingUrl  String?
 
+  rigs     Rig[]
   sessions PlaySession[]
   queue    QueueEntry[]
+}
+
+enum RigStatus {
+  free // the next player in line gets it
+  held // kept for the player whose turn it is
+  in_use // a session runs on it
+  releasing // shutting down after a session
+  offline // gone from the pool, protected, or resting after it failed to start
+}
+
+/// One machine = one player at a time. The row is the lease: whoever holds the machine is written on it, so it can't be
+/// given out twice. Machines come from the KubeVirt pool; local development has one fixed or a few simulated ones.
+model Rig {
+  name          String       @id // VM name
+  regionId      String
+  region        Region       @relation(fields: [regionId], references: [id])
+  /// lowest plan it is meant for; it also serves every plan below
+  tier          PlanId
+  provider      String // kubevirt | fixed | simulated
+  status        RigStatus    @default(offline)
+  statusAt      DateTime     @default(now()) @db.Timestamptz(3)
+  queueEntryId  String?      @unique
+  queueEntry    QueueEntry?  @relation(fields: [queueEntryId], references: [id], onDelete: SetNull)
+  sessionId     String?      @unique
+  session       PlaySession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  publicIp      String?
+  /// its own address, when it isn't built from the public IP
+  streamUrl     String?
+  /// failed starts in a row; it rests until retryAt before anyone gets it again
+  failures      Int          @default(0)
+  retryAt       DateTime?    @db.Timestamptz(3)
+  note          String?
+  /// what the machine last said about itself. A change nobody made is written to the log as tampering
+  reportedAt    DateTime?    @db.Timestamptz(3)
+  bootedAt      DateTime?    @db.Timestamptz(3)
+  hostVersion   String?
+  hostSha256    String?
+  hostStartedAt DateTime?    @db.Timestamptz(3)
+  secureBoot    Boolean?
+  testSigning   Boolean?
+  /// the game running on it, and the session it was reported for
+  program       String?
+  programFor    String?
+  /// an API process is starting or stopping it until then
+  workUntil     DateTime?    @db.Timestamptz(3)
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
+
+  @@index([regionId, status])
 }
 
 enum QueueStatus {
@@ -284,24 +572,43 @@ enum QueueStatus {
 }
 
 model QueueEntry {
-  id        String      @id @default(cuid())
-  userId    String
-  gameSlug  String
-  regionId  String
-  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  game      Game        @relation(fields: [gameSlug], references: [slug])
-  region    Region      @relation(fields: [regionId], references: [id])
-  plan      PlanId
-  priority  Int // higher plans jump the queue
+  id             String       @id @default(cuid())
+  userId         String
+  gameSlug       String
+  regionId       String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game           Game         @relation(fields: [gameSlug], references: [slug])
+  region         Region       @relation(fields: [regionId], references: [id])
+  plan           PlanId
+  priority       Int // higher plans jump the queue
   /// "main" for paying plans, "trial" for ₹99 trial passes — separate lines, separate positions
-  kind        String      @default("main")
-  trialPassId String?
-  status    QueueStatus @default(waiting)
-  createdAt DateTime    @default(now())
-  readyAt   DateTime?
+  kind           String       @default("main")
+  trialPassId    String?
+  trialPass      TrialPass?   @relation(fields: [trialPassId], references: [id], onDelete: SetNull)
+  status         QueueStatus  @default(waiting)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  /// the place in line; older than createdAt when a machine failed to start and the player kept their place
+  queuedAt       DateTime     @default(now()) @db.Timestamptz(3)
+  /// the waiting page was last open then; nobody is given a machine while they're away
+  lastSeenAt     DateTime     @default(now()) @db.Timestamptz(3)
+  readyAt        DateTime?    @db.Timestamptz(3)
+  /// the machine is kept for the player until then
+  readyExpiresAt DateTime?    @db.Timestamptz(3)
+  endedAt        DateTime?    @db.Timestamptz(3)
+  /// started | left | switched | not_started | away | no_access
+  endReason      String?
+  updatedAt      DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
+  rig            Rig?
+  session        PlaySession?
 
-  @@index([regionId, status, priority, createdAt])
-  @@index([regionId, kind, status])
+  @@unique([userId], map: "QueueEntry_one_place_per_player", where: raw("(status = ANY (ARRAY['waiting'::\"QueueStatus\", 'ready'::\"QueueStatus\"]))"))
+  @@index([regionId, kind, priority(sort: Desc), queuedAt, id], where: raw("status = 'waiting'"), map: "QueueEntry_line")
+  @@index([readyExpiresAt], where: raw("status = 'ready'"), map: "QueueEntry_holds")
+  @@index([userId, createdAt])
+  @@index([trialPassId])
+  @@index([gameSlug])
+  @@index([createdAt])
+  @@index([endedAt])
 }
 
 enum TrialStatus {
@@ -313,20 +620,25 @@ enum TrialStatus {
 
 /// A ₹99 trial pass: one session of TRIAL_MINUTES on Standard-tier games, usable within TRIAL_VALID_DAYS of purchase.
 model TrialPass {
-  id          String      @id @default(cuid())
+  id          String       @id @default(cuid())
   userId      String
-  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  orderId     String      @unique
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orderId     String       @unique
   paymentId   String
   amount      Int // paise, GST included
-  status      TrialStatus @default(unused)
-  minutes     Int         @default(10)
-  sessionId   String?
-  usedSeconds Int         @default(0)
-  purchasedAt DateTime    @default(now())
-  expiresAt   DateTime
-  startedAt   DateTime?
-  endedAt     DateTime?
+  status      TrialStatus  @default(unused)
+  minutes     Int          @default(10)
+  /// the one session it was used for
+  sessionId   String?      @unique
+  session     PlaySession? @relation("PassSession", fields: [sessionId], references: [id], onDelete: SetNull)
+  usedSeconds Int          @default(0)
+  purchasedAt DateTime     @default(now()) @db.Timestamptz(3)
+  expiresAt   DateTime     @db.Timestamptz(3)
+  startedAt   DateTime?    @db.Timestamptz(3)
+  endedAt     DateTime?    @db.Timestamptz(3)
+
+  queue    QueueEntry[]
+  sessions PlaySession[] @relation("SessionPass")
 
   @@index([userId, status])
 }
@@ -339,36 +651,205 @@ enum SessionStatus {
 }
 
 model PlaySession {
-  id         String        @id @default(cuid())
-  userId     String
-  gameSlug   String
-  regionId   String
-  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  game       Game          @relation(fields: [gameSlug], references: [slug])
-  region     Region        @relation(fields: [regionId], references: [id])
-  plan       PlanId
-  launcher   String? // Steam | GOG | Epic
-  resolution String?
-  fps        Int?
-  status     SessionStatus @default(starting)
-  vmName     String? // KubeVirt VM leased from the pool
-  vmIp       String?
-  vmNode     String?
-  streamUrl  String?
-  failReason String?
-  startedAt  DateTime      @default(now())
-  /// when the rig became playable — gaming hours are counted from here (boot time is free)
-  runningAt  DateTime?
-  endedAt    DateTime?
-  /// user | quota (monthly hours used up) | max_length | sweeper
-  endReason  String?
+  id           String          @id @default(cuid())
+  userId       String
+  gameSlug     String
+  regionId     String
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game         Game            @relation(fields: [gameSlug], references: [slug])
+  region       Region          @relation(fields: [regionId], references: [id])
+  plan         PlanId
+  /// the place in line it came from
+  queueEntryId String?         @unique
+  queueEntry   QueueEntry?     @relation(fields: [queueEntryId], references: [id], onDelete: SetNull)
+  launcher     String? // name of the launcher it is played with
+  resolution   String?
+  fps          Int?
+  status       SessionStatus   @default(starting)
+  vmName       String? // the machine (Rig.name)
+  vmIp         String?
+  vmNode       String?
+  streamUrl    String?
+  /// what went wrong, for support; players get a plain message instead
+  failReason   String?
+  startedAt    DateTime        @default(now()) @db.Timestamptz(3)
+  /// the current machine was asked to start then (a second one is tried when the first fails)
+  bootAt       DateTime        @default(now()) @db.Timestamptz(3)
+  bootAttempts Int             @default(1)
+  /// the machine is up and the player can connect
+  rigReadyAt   DateTime?       @db.Timestamptz(3)
+  /// first picture on the player's screen — gaming hours and trial minutes are counted from here (starting up is free)
+  /// the first picture. Nothing is counted yet
+  connectedAt  DateTime?       @db.Timestamptz(3)
+  runningAt    DateTime?       @db.Timestamptz(3)
+  /// the player's page last said it was playing
+  lastSeenAt   DateTime?       @db.Timestamptz(3)
+  /// their page went silent and that was written to the log; empty again once they're back
+  awayNotedAt  DateTime?       @db.Timestamptz(3)
+  /// it ends by itself then: trial minutes, monthly hours or the longest session allowed
+  endsAt       DateTime?       @db.Timestamptz(3)
+  endedAt      DateTime?       @db.Timestamptz(3)
+  /// hours are counted up to here: the end, or when the player was last there
+  playedUntil  DateTime?       @db.Timestamptz(3)
+  /// what the player had left afterwards: of the month's hours, or of the trial's minutes
+  secondsLeft  Int?
+  /// user | quota (monthly hours used up) | max_length | trial_over | game_not_started | disconnected | rig_lost |
+  /// boot_failed | never_connected | account_deleted | sweeper (older rows)
+  endReason    String?
   /// set when this session is a ₹99 trial (ends automatically after the trial minutes)
-  trialPassId String?
-  deviceId   String?
-  device     Device?       @relation(fields: [deviceId], references: [id])
+  trialPassId  String?
+  trialPass    TrialPass?      @relation("SessionPass", fields: [trialPassId], references: [id], onDelete: SetNull)
+  usedPass     TrialPass?      @relation("PassSession")
+  deviceId     String?
+  device       Device?         @relation(fields: [deviceId], references: [id])
+  updatedAt    DateTime        @default(now()) @updatedAt @db.Timestamptz(3)
+  rig          Rig?
+  stream       StreamSample[]
+  host         HostSample[]
+  quality      SessionQuality?
+  launch       GameLaunch?
 
+  @@unique([userId], map: "PlaySession_one_live_per_player", where: raw("(status = ANY (ARRAY['starting'::\"SessionStatus\", 'running'::\"SessionStatus\"]))"))
+  @@unique([vmName], map: "PlaySession_one_live_per_machine", where: raw("(status = ANY (ARRAY['starting'::\"SessionStatus\", 'running'::\"SessionStatus\"]))"))
+  // a pass has one session that is live or was played; a session that never got a picture gives the pass back
+  @@unique([trialPassId], map: "PlaySession_one_per_trial_pass", where: raw("((status = ANY (ARRAY['starting'::\"SessionStatus\", 'running'::\"SessionStatus\"])) OR (\"runningAt\" IS NOT NULL))"))
   @@index([userId, startedAt])
+  @@index([userId, connectedAt], where: raw("((\"connectedAt\" IS NOT NULL) AND (\"runningAt\" IS NULL))"), map: "PlaySession_unpaid")
   @@index([userId, runningAt])
+  @@index([regionId, endedAt])
+  @@index([deviceId])
+  @@index([gameSlug])
+  @@index([startedAt])
+  @@index([endedAt])
+}
+
+/// One row per thing that happened: queue, session, login, renewal, crash, tamper. Written in the same
+/// transaction as the change it describes. Also the outbox: a worker hands each row to Kafka
+/// (key = player, so one player's rows stay in order), or to the same handlers directly when Kafka isn't set up.
+/// Ids are plain text on purpose: the log outlives the rows it describes. Rows can only be added: the database refuses
+/// to change or delete one (trigger play_event_append_only).
+model PlayEvent {
+  seq           BigInt    @id @default(autoincrement())
+  id            String    @unique @default(dbgenerated("gen_random_uuid()"))
+  type          String // queue.joined, session.ended, auth.login, …
+  /// null once the account is deleted, or when the fact is not about one player
+  userId        String?
+  user          User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  regionId      String?
+  queueEntryId  String?
+  sessionId     String?
+  trialPassId   String?
+  rigName       String?
+  /// the game this fact is about, when there is one
+  gameSlug      String?
+  /// webhook id or payment id, so the same notice stored twice changes nothing
+  sourceId      String?   @unique
+  reason        String?
+  data          Json      @default("{}")
+  at            DateTime  @default(now()) @db.Timestamptz(3)
+  /// handed to Kafka (or Kafka isn't set up)
+  publishedAt   DateTime? @db.Timestamptz(3)
+  /// our own handlers (playtime, monthly hours, trial status on the website) are done with it
+  handledAt     DateTime? @db.Timestamptz(3)
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now()) @db.Timestamptz(3)
+  lastError     String?
+
+  @@index([seq], where: raw("\"publishedAt\" IS NULL OR \"handledAt\" IS NULL"), map: "PlayEvent_outbox")
+  @@index([userId, seq])
+  @@index([type, at])
+  @@index([gameSlug, at])
+  @@index([sessionId])
+  @@index([queueEntryId])
+}
+
+/// The stream as the player's own browser received it since the last check-in (about 10 s). Taken from the browser's
+/// running totals, so it is what really arrived in that time and not a momentary reading.
+model StreamSample {
+  sessionId   String
+  session     PlaySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  at          DateTime    @default(now()) @db.Timestamptz(3)
+  /// length of the interval
+  seconds     Float
+  fps         Float
+  /// the frame rate the machine was sending at
+  targetFps   Int?
+  width       Int
+  height      Int
+  bitrateKbps Int
+  lossPercent Float
+  pingMs      Int?
+  jitterMs    Int?
+  freezes     Int         @default(0)
+  codec       String?
+
+  @@id([sessionId, at])
+  @@index([at])
+}
+
+/// What the machine said about itself while the session was on it (deploy/agent/report-health.ps1, every 15 s).
+model HostSample {
+  sessionId      String
+  session        PlaySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  at             DateTime    @default(now()) @db.Timestamptz(3)
+  /// the machine's own clock
+  reportedAt     DateTime?   @db.Timestamptz(3)
+  vmName         String
+  cpuPercent     Float?
+  memoryPercent  Float?
+  gpuPercent     Float?
+  /// the GPU's video encoder
+  encoderPercent Float?
+  gpuMemMiB      Int?
+  /// empty when the machine can't read it: a virtual GPU has no sensor
+  gpuTempC       Float?
+  cpuTempC       Float?
+
+  @@id([sessionId, at])
+  @@index([at])
+}
+
+/// One line per played session, worked out from its samples when it's over. Stays when the samples are deleted.
+model SessionQuality {
+  sessionId        String      @id
+  session          PlaySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  /// how much of the session was measured
+  measuredSeconds  Float
+  fpsAverage       Float?
+  /// the worst interval
+  fpsLowest        Float?
+  pingAverageMs    Float?
+  pingHighestMs    Int?
+  lossPercent      Float?
+  bitrateKbps      Int?
+  width            Int?
+  height           Int?
+  freezes          Int?
+  cpuAverage       Float?
+  cpuHighest       Float?
+  gpuAverage       Float?
+  gpuHighest       Float?
+  gpuMemHighestMiB Int?
+  gpuTempHighestC  Float?
+  updatedAt        DateTime    @default(now()) @updatedAt @db.Timestamptz(3)
+}
+
+/// Which handler has already applied which event. Written in the same transaction as the effect, so an event that
+/// arrives twice (Kafka redelivery, a crash after the work was done) changes nothing the second time.
+model HandledEvent {
+  handler String
+  eventId String
+  at      DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([handler, eventId])
+  @@index([at])
+}
+
+/// Jobs that only one API process may do at a time. The row runs out by itself when that process dies.
+model WorkerLease {
+  name   String   @id
+  holder String
+  until  DateTime @db.Timestamptz(3)
 }
 
 model Device {
@@ -378,8 +859,8 @@ model Device {
   name       String
   kind       String // desktop | phone | tablet | tv
   userAgent  String?
-  lastSeenAt DateTime @default(now())
-  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now()) @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
 
   sessions PlaySession[]
 
@@ -389,16 +870,17 @@ model Device {
 // ─── Stats & achievements ────────────────────────────────────────────────────
 
 model UserStats {
-  userId          String    @id
-  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  xp              Int       @default(0)
-  level           Int       @default(1)
-  totalMinutes    Int       @default(0)
-  gamesPlayed     Int       @default(0)
-  currentStreak   Int       @default(0)
-  longestStreak   Int       @default(0)
-  lastPlayedDay   DateTime?
-  updatedAt       DateTime  @updatedAt
+  userId        String    @id
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  xp            Int       @default(0)
+  level         Int       @default(1)
+  totalMinutes  Int       @default(0)
+  gamesPlayed   Int       @default(0)
+  currentStreak Int       @default(0)
+  longestStreak Int       @default(0)
+  /// calendar day in India
+  lastPlayedDay DateTime? @db.Date
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
 }
 
 model Achievement {
@@ -413,6 +895,8 @@ model Achievement {
   game        Game?   @relation(fields: [gameSlug], references: [slug])
 
   users UserAchievement[]
+
+  @@index([gameSlug])
 }
 
 model UserAchievement {
@@ -421,7 +905,83 @@ model UserAchievement {
   user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
   achievement   Achievement @relation(fields: [achievementId], references: [id], onDelete: Cascade)
   progress      Int         @default(0)
-  unlockedAt    DateTime?
+  unlockedAt    DateTime?   @db.Timestamptz(3)
 
   @@id([userId, achievementId])
+  @@index([achievementId])
+}
+
+// ─── Traffic (src/traffic) ───────────────────────────────────────────────────
+
+/// One stretch of time in which a machine could be used. Written by a trigger on Rig.
+model RigShift {
+  id       BigInt    @id @default(autoincrement())
+  rigName  String
+  regionId String
+  tier     PlanId
+  provider String
+  from     DateTime  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(3)
+  until    DateTime? @db.Timestamptz(3)
+
+  @@unique([rigName], map: "RigShift_open", where: raw("(until IS NULL)"))
+  @@index([until])
+}
+
+/// Usage of one hour, day, week or month (India's), in total and per region, plan and game. Worked out from the queue and
+/// the sessions, so it can always be made again. Nobody is named in it. Unique people can't be added up across rows.
+model TrafficPeriod {
+  environment             String // local | production
+  unit                    String // hour | day | week | month
+  start                   DateTime  @db.Timestamptz(3)
+  end                     DateTime  @db.Timestamptz(3)
+  dimension               String // all | region | plan | game
+  value                   String // "" for all
+  /// the period is over
+  complete                Boolean
+  /// most at the same moment, and the first moment it was reached. Online = in line, called, or in a session
+  peakOnline              Int       @default(0)
+  peakOnlineAt            DateTime? @db.Timestamptz(3)
+  peakPlaying             Int       @default(0)
+  peakPlayingAt           DateTime? @db.Timestamptz(3)
+  peakWaiting             Int       @default(0)
+  peakWaitingAt           DateTime? @db.Timestamptz(3)
+  /// machines kept for a player or with a session on them
+  peakMachines            Int       @default(0)
+  peakMachinesAt          DateTime? @db.Timestamptz(3)
+  /// most machines there at once (total and per region; null where it isn't known)
+  machinesMost            Int?
+  machineSeconds          Float     @default(0)
+  machineSecondsAvailable Float?
+  /// different people: users = signed in, waited or played
+  users                   Int       @default(0)
+  players                 Int       @default(0)
+  /// players who had never played before
+  newPlayers              Int       @default(0)
+  signUps                 Int?
+  playedSeconds           Float     @default(0)
+  joins                   Int       @default(0)
+  starts                  Int       @default(0)
+  plays                   Int       @default(0)
+  failed                  Int       @default(0)
+  /// turned away because the region had no machine for them
+  refused                 Int       @default(0)
+  /// gave up before their turn
+  leftWaiting             Int       @default(0)
+  missedTurn              Int       @default(0)
+  /// got a machine in this period, and how many seconds they had waited
+  called                  Int       @default(0)
+  waitMedian              Float?
+  waitP90                 Float?
+  waitLongest             Float?
+  computedAt              DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@id([environment, unit, dimension, value, start])
+}
+
+model TrafficState {
+  environment   String   @id
+  doneUntil     DateTime @db.Timestamptz(3)
+  firstHour     DateTime @db.Timestamptz(3)
+  longPeriodsAt DateTime @db.Timestamptz(3)
+  ranAt         DateTime @db.Timestamptz(3)
 }

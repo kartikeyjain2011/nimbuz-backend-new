@@ -1,0 +1,12 @@
+{
+  "name": "Nimbus people online",
+  "metric": "nimbus_people_online",
+  "description": "Signed-in people waiting or playing at the same time, on the live site. Learns the time of day after 2 days and the weekday after 2 weeks of data",
+  "algorithm": "grafana_prophet_1_0_1",
+  "datasourceType": "prometheus",
+  "datasourceUid": "grafanacloud-prom",
+  "queryParams": { "expr": "sum(max by (state, region) (max_over_time(nimbus_traffic_people{environment=\"production\"}[15m])))" },
+  "interval": 900,
+  "trainingWindow": 7776000,
+  "trainingFrequency": 86400
+}

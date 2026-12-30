@@ -1,0 +1,126 @@
+# Nimbus stream manager (stream-manager/): makes player PCs ready, gives them their orders, and starts them as new after
+# every session. Two run on different machines, one leads. Installed by stream-manager/install.sh.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+rules:
+  # which of them it may make, change or remove is decided by the policy at the end of this file
+  - { apiGroups: [kubevirt.io], resources: [virtualmachines], verbs: [get, list, create, delete] }
+  - { apiGroups: [kubevirt.io], resources: [virtualmachineinstances], verbs: [get, delete] }
+  - { apiGroups: [""], resources: [persistentvolumeclaims], verbs: [create] }
+  - { apiGroups: [""], resources: [pods], verbs: [get, list, patch] }
+  # Kubernetes can't narrow this down to some pods. The manager checks the label nimbuz.com/temp-disk before it uses it
+  - { apiGroups: [""], resources: [pods/exec], verbs: [get, create] }
+  - { apiGroups: [coordination.k8s.io], resources: [leases], verbs: [create] }
+  - { apiGroups: [coordination.k8s.io], resources: [leases], resourceNames: [nimbuz-stream-manager], verbs: [get, update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+subjects: [{ kind: ServiceAccount, name: nimbuz-stream-manager, namespace: gaming }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: nimbuz-stream-manager }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app: nimbuz-stream-manager, app.kubernetes.io/part-of: nimbuz } }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: nimbuz-stream-manager } }
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 1, maxSurge: 0 } }
+  template:
+    metadata: { labels: { app: nimbuz-stream-manager, app.kubernetes.io/part-of: nimbuz } }
+    spec:
+      serviceAccountName: nimbuz-stream-manager
+      priorityClassName: system-cluster-critical
+      nodeSelector: { nimbusplay.com/kubevirt-infra: "true" }
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: { matchLabels: { app: nimbuz-stream-manager } } }
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: manager
+          image: docker.io/library/node:24-alpine
+          command: [node, /app/server.mjs]
+          env:
+            - { name: NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
+          # API_URL, INVENTORY_SECRET, PCS. Without them it stands by and touches nothing
+          envFrom: [{ configMapRef: { name: nimbuz-stream-manager-settings } }, { secretRef: { name: nimbuz-stream-manager, optional: true } }]
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, failureThreshold: 3 }
+          resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { memory: 512Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: app, mountPath: /app, readOnly: true }
+            - { name: agent, mountPath: /agent, readOnly: true }
+            - { name: engine, mountPath: /engine, readOnly: true }
+      volumes:
+        - { name: app, configMap: { name: nimbuz-stream-manager-app } }
+        - { name: agent, configMap: { name: nimbuz-stream-manager-agent } }
+        - name: engine
+          projected: { sources: [{ configMap: { name: nimbuz-stream-manager-engine-0 } }, { configMap: { name: nimbuz-stream-manager-engine-1 } }] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+spec: { minAvailable: 1, selector: { matchLabels: { app: nimbuz-stream-manager } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: nimbuz-stream-manager, namespace: gaming, labels: { app: nimbuz-stream-manager, app.kubernetes.io/part-of: nimbuz } }
+spec: { selector: { app: nimbuz-stream-manager }, ports: [{ name: http, port: 8080, targetPort: http }] }
+---
+# What there is on the nodes and what is free. Reading only
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: nimbuz-stream-manager, labels: { app.kubernetes.io/part-of: nimbuz } }
+rules: [{ apiGroups: [""], resources: [nodes, pods], verbs: [get, list] }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: nimbuz-stream-manager, labels: { app.kubernetes.io/part-of: nimbuz } }
+subjects: [{ kind: ServiceAccount, name: nimbuz-stream-manager, namespace: gaming }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: nimbuz-stream-manager }
+---
+# How many PCs of each kind there should be, and on which nodes. min: always there, spare: ready beyond those in use, max: never more
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: nimbuz-stream-manager-settings, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+data:
+  GPU_NODES: "10.0.2.15,10.0.2.165,10.0.2.233"
+  POOL: '{"standard":{"min":2,"spare":0,"max":2},"performance":{"min":0,"spare":0,"max":0}}'
+---
+# The cluster itself holds the manager to player PCs. Even with a mistake in its code, or in other hands, it can't touch the
+# original Windows (golden-windows-build) or make a PC that could write to a shared disk.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: nimbuz-stream-manager, labels: { app.kubernetes.io/part-of: nimbuz } }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - { apiGroups: [kubevirt.io], apiVersions: ["*"], operations: [CREATE, UPDATE, DELETE], resources: [virtualmachines, virtualmachineinstances] }
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE, DELETE], resources: [persistentvolumeclaims] }
+  matchConditions:
+    - { name: only-the-manager, expression: "request.userInfo.username == 'system:serviceaccount:gaming:nimbuz-stream-manager'" }
+  variables:
+    - { name: it, expression: "request.operation == 'DELETE' ? oldObject : object" }
+    - { name: ours, expression: "has(variables.it.metadata.labels) && 'nimbuz.com/pool' in variables.it.metadata.labels" }
+  validations:
+    - expression: "variables.ours || (request.resource.resource == 'virtualmachineinstances' && request.operation == 'DELETE' && variables.it.metadata.name in ['pc-small', 'pc-big'])"
+      message: the stream manager may only touch PCs of the pool
+    - expression: "!(request.resource.resource == 'virtualmachines' && request.operation == 'CREATE') || object.spec.template.spec.volumes.all(v, has(v.persistentVolumeClaim) ? (v.persistentVolumeClaim.claimName == object.metadata.name + '-windows-temp' || (v.persistentVolumeClaim.claimName.startsWith('windows-shared-') && has(v.persistentVolumeClaim.readOnly) && v.persistentVolumeClaim.readOnly)) : (has(v.ephemeral) && v.ephemeral.persistentVolumeClaim.claimName == 'game-library-shared'))"
+      message: a player PC may only write to its own small disk
+    - expression: "request.resource.resource != 'persistentvolumeclaims' || request.operation != 'CREATE' || (object.metadata.name.endsWith('-windows-temp') && object.spec.storageClassName.startsWith('nvmesh-temp-'))"
+      message: the stream manager may only make small temporary disks
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: nimbuz-stream-manager, labels: { app.kubernetes.io/part-of: nimbuz } }
+spec: { policyName: nimbuz-stream-manager, validationActions: [Deny, Audit] }

@@ -1,0 +1,59 @@
+# Nimbus ABR server (abr-server/): divides a player's internet line between the streams on it. Two run on different
+# machines, one leads, and only the leader is ready, so the Service always reaches the one that knows. Installed by
+# abr-server/install.sh, which also makes its secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: nimbuz-abr-server, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: nimbuz-abr-server, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+rules: # its own lease and nothing else: it can't see or touch any PC
+  - { apiGroups: [coordination.k8s.io], resources: [leases], verbs: [create] }
+  - { apiGroups: [coordination.k8s.io], resources: [leases], resourceNames: [nimbuz-abr-server], verbs: [get, update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: nimbuz-abr-server, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+subjects: [{ kind: ServiceAccount, name: nimbuz-abr-server, namespace: gaming }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: nimbuz-abr-server }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: nimbuz-abr-server, namespace: gaming, labels: { app: nimbuz-abr-server, app.kubernetes.io/part-of: nimbuz } }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: nimbuz-abr-server } }
+  # only one of the two is ever "ready", so waiting for readiness would hold up every update
+  strategy: { type: Recreate }
+  template:
+    metadata: { labels: { app: nimbuz-abr-server, app.kubernetes.io/part-of: nimbuz } }
+    spec:
+      serviceAccountName: nimbuz-abr-server
+      priorityClassName: system-cluster-critical
+      nodeSelector: { nimbusplay.com/kubevirt-infra: "true" }
+      terminationGracePeriodSeconds: 20
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: { matchLabels: { app: nimbuz-abr-server } } }
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: abr
+          image: docker.io/library/node:24-alpine
+          command: [node, /app/server.mjs]
+          env:
+            - { name: NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
+            - { name: ABR_SECRET, valueFrom: { secretKeyRef: { name: nimbuz-abr-server, key: ABR_SECRET } } }
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 2, failureThreshold: 1 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, failureThreshold: 3 }
+          resources: { requests: { cpu: 200m, memory: 128Mi }, limits: { memory: 512Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: app, mountPath: /app, readOnly: true }]
+      volumes: [{ name: app, configMap: { name: nimbuz-abr-server-app } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: nimbuz-abr-server, namespace: gaming, labels: { app: nimbuz-abr-server, app.kubernetes.io/part-of: nimbuz } }
+spec: { selector: { app: nimbuz-abr-server }, ports: [{ name: http, port: 8080, targetPort: http }] }

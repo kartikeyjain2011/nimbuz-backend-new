@@ -1,8 +1,9 @@
 import { Controller, Get, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { AuthModule, ClerkAuthGuard, Public } from './auth/auth';
+import { PlayerThrottlerGuard } from './common/throttler.guard';
 import { GamesModule } from './games/games.module';
 import { InfraModule } from './infra/infra.module';
 import { LibraryModule } from './library/library.module';
@@ -12,9 +13,13 @@ import { MetricsModule } from './metrics/metrics.service';
 import { RedisModule, RedisService, UpstashThrottlerStorage } from './redis/redis.service';
 import { TurnstileModule } from './common/turnstile.service';
 import { PrismaModule, PrismaService } from './prisma/prisma.service';
+import { ActivityModule } from './activity/activity-log.service';
+import { ReportModule } from './activity/report.module';
 import { SessionsModule } from './sessions/sessions.module';
 import { StatsModule } from './stats/stats.module';
+import { StoresModule } from './stores/stores.module';
 import { SubscriptionsModule } from './subscriptions/subscriptions.module';
+import { TrafficModule } from './traffic/traffic.module';
 import { UsersModule } from './users/users.module';
 
 @Controller()
@@ -33,32 +38,37 @@ class HealthController {
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     RedisModule,
-    // 120 requests / minute per client by default; counters live in Upstash so every API instance shares them
+    // 120 requests / minute per player and route by default; counters live in Upstash so every API instance shares them
     ThrottlerModule.forRootAsync({
       inject: [RedisService],
       useFactory: (redis: RedisService) => ({
-        throttlers: [{ ttl: 60_000, limit: 120 }],
-        ...(redis.client && { storage: new UpstashThrottlerStorage(redis.client) }),
+        throttlers: [{ ttl: 60_000, limit: Number(process.env.RATE_LIMIT_PER_MINUTE ?? 120) }],
+        ...(redis.enabled && { storage: new UpstashThrottlerStorage(redis) }),
       }),
     }),
     PrismaModule,
     MetricsModule,
+    ActivityModule,
     InvoiceModule,
     MailModule,
     TurnstileModule,
     AuthModule,
     InfraModule,
     UsersModule,
+    StoresModule,
     GamesModule,
     LibraryModule,
     SubscriptionsModule,
     StatsModule,
     SessionsModule,
+    ReportModule,
+    TrafficModule,
   ],
   controllers: [HealthController],
   providers: [
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    // in this order: the rate limit counts per signed-in player
     { provide: APP_GUARD, useClass: ClerkAuthGuard },
+    { provide: APP_GUARD, useClass: PlayerThrottlerGuard },
   ],
 })
 export class AppModule {}

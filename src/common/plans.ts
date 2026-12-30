@@ -55,6 +55,26 @@ export function trialPrice() {
 }
 export const tier = (p: PlanId) => RANK[p];
 
+/** May this plan choose its own picture? Standard and the trial play at one fixed size and frame rate; Performance chooses. */
+export const choosesPicture = (plan: PlanId) => RANK[plan] >= 1;
+
+/** The frame rate a session starts with: the plan's own, or what the player asked for when their plan may choose. */
+export const startFps = (asked: number | undefined, plan: PlanId) => (choosesPicture(plan) ? Math.min(asked ?? PLANS[plan].maxFps, PLANS[plan].maxFps) : PLANS[plan].maxFps);
+
+/** "1080p" as the display knows it. */
+export const pixels = (resolution: string) => {
+  const height = parseInt(resolution, 10);
+  return { width: Math.round((height * 16) / 9 / 2) * 2, height };
+};
+
+/** The resolution a session starts with: what the player asked for ("1440p"), never above the plan. Fixed when the plan doesn't choose. */
+export function startResolution(asked: string | undefined, plan: PlanId) {
+  const max = PLANS[plan].maxResolution;
+  if (!choosesPicture(plan)) return max;
+  const lines = /^\d{3,4}p?$/.test(asked ?? '') ? parseInt(asked!, 10) : 0;
+  return lines >= 360 && lines <= parseInt(max, 10) ? `${lines}p` : max;
+}
+
 /** The current plan equivalent of any plan id (e.g. a game that needed "pro" now needs Performance). */
 export const current = (p: PlanId): ActivePlanId => (RANK[p] >= 1 ? 'performance' : 'standard');
 

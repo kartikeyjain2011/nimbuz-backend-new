@@ -1,30 +1,47 @@
-# NVMesh storage — current cluster layout (namespace "gaming"):
+# NVMesh storage for the players' PCs. The groups named under "vpg" are made by deploy/storage/groups.py.
 #
-#   gaming/np-game-library   7451Gi · Block · RWO · StorageClass nvmesh-golden-retain · VPG DEFAULT_RAID_10_VPG
-#                            attached to VM golden-windows-build as a virtio disk, serial NIMBUSGAME
-#   nvmesh-raid10            StorageClass for boot-disk clones
-#
-# Default mode (VM_CREATE_MODE=adopt): nothing to apply — existing VMs keep their NVMesh disks.
-#
-# Clone mode, once the golden boot image PVC is built (GOLDEN_IMAGE_PVC):
-#   GAME_LIBRARY_MODE=clone   each new pool VM gets its own CDI clone of np-game-library (RWO is fine).
-#                             Stop golden-windows-build first so the clone is consistent.
-#   GAME_LIBRARY_MODE=shared  make ONE read-many copy and attach it read-only to every VM
-#                             (NVMesh supports ReadWriteMany for Block volumes):
----
-apiVersion: cdi.kubevirt.io/v1beta1
-kind: DataVolume
+#   nvmesh-windows-retain   the one shared Windows disk: mirrored, CRC Check on, never deleted by Kubernetes
+#   nvmesh-temp-<server>    a player's own 25 GB on the server their PC runs on. Made when the PC starts and
+#                           deleted with it, so nothing a player leaves behind is kept
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
 metadata:
-  name: np-game-library-shared
-  namespace: gaming
-spec:
-  source:
-    pvc: { namespace: gaming, name: np-game-library }
-  storage:
-    storageClassName: nvmesh-golden-retain
-    accessModes: ["ReadWriteMany"]
-    volumeMode: Block
-    resources:
-      requests:
-        storage: 7451Gi
-# then: GAME_LIBRARY_MODE=shared, GAME_LIBRARY_PVC=np-game-library-shared
+  name: nvmesh-windows-retain
+  labels: { app.kubernetes.io/part-of: nimbuz }
+provisioner: nvmesh-csi.excelero.com
+parameters: { vpg: NP-WINDOWS }
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nvmesh-temp-10-0-2-15
+  labels: { app.kubernetes.io/part-of: nimbuz }
+provisioner: nvmesh-csi.excelero.com
+parameters: { vpg: NP-TEMP-15, csi.storage.k8s.io/fstype: xfs }
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions: [noatime]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nvmesh-temp-10-0-2-233
+  labels: { app.kubernetes.io/part-of: nimbuz }
+provisioner: nvmesh-csi.excelero.com
+parameters: { vpg: NP-TEMP-233, csi.storage.k8s.io/fstype: xfs }
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions: [noatime]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nvmesh-temp-10-0-2-165
+  labels: { app.kubernetes.io/part-of: nimbuz }
+provisioner: nvmesh-csi.excelero.com
+parameters: { vpg: NP-TEMP-165, csi.storage.k8s.io/fstype: xfs }
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions: [noatime]

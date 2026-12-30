@@ -1,6 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { ClerkService } from '../auth/auth';
+import { RigsService } from '../infra/rigs.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { endEverything } from '../sessions/end-everything';
+import { ActivityLog } from '../activity/activity-log.service';
 
 type ClerkUserLike = {
   id: string;
@@ -14,6 +17,8 @@ type ClerkUserLike = {
   primary_email_address_id?: string;
   first_name?: string | null;
   last_name?: string | null;
+  createdAt?: number;
+  created_at?: number;
 };
 
 @Injectable()
@@ -21,6 +26,8 @@ export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly clerk: ClerkService,
+    private readonly rigs: RigsService,
+    private readonly events: ActivityLog,
   ) {}
 
   /** Normalises both the SDK object and the raw webhook payload. */
@@ -36,9 +43,18 @@ export class UsersService {
     };
   }
 
-  async upsertFromClerk(u: ClerkUserLike) {
+  /** The player's row, and the sign-up in the log when it's new. Clerk's notice and their first visit can come at the same time. */
+  upsertFromClerk(u: ClerkUserLike) {
     const data = this.fromClerk(u);
-    return this.prisma.user.upsert({ where: { id: u.id }, create: { id: u.id, ...data, stats: { create: {} } }, update: data });
+    return this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.user.createMany({ data: [{ id: u.id, ...data }], skipDuplicates: true });
+      if (count) {
+        await tx.userStats.createMany({ data: [{ userId: u.id }], skipDuplicates: true });
+        const signedUp = u.createdAt ?? u.created_at;
+        await this.events.add(tx, [{ type: 'user.created', userId: u.id, sourceId: `user:${u.id}`, data: { signedUpAt: signedUp ? new Date(signedUp).toISOString() : null } }]);
+      }
+      return tx.user.update({ where: { id: u.id }, data });
+    });
   }
 
   /** Make sure a local row exists for this Clerk user (first API call after sign-up). */
@@ -73,7 +89,11 @@ export class UsersService {
     });
   }
 
+  /** The account is gone at Clerk. Ends what is still running first, or its machine would stay taken. Invoices and payments stay. */
   remove(userId: string) {
-    return this.prisma.user.deleteMany({ where: { id: userId } });
+    return this.prisma.$transaction(async (tx) => {
+      await endEverything(tx, userId, this.rigs, this.events);
+      return tx.user.deleteMany({ where: { id: userId } });
+    });
   }
 }

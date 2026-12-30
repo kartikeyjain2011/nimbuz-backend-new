@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activePlan, current, price, tier, trialPrice } from './plans';
+import { activePlan, current, price, startResolution, tier, trialPrice } from './plans';
 
 const future = new Date(Date.now() + 86_400_000);
 const past = new Date(Date.now() - 86_400_000);
@@ -55,5 +55,18 @@ describe('activePlan — only paid cycles can play', () => {
 
   it('no subscription, no play', () => {
     expect(activePlan(null)).toBeNull();
+  });
+});
+
+describe('startResolution', () => {
+  it('gives what was asked for, up to the plan', () => {
+    expect(startResolution('720p', 'performance')).toBe('720p');
+    expect(startResolution('1440', 'performance')).toBe('1440p');
+    expect(startResolution('2160p', 'standard')).toBe('1080p');
+    expect(startResolution('2160p', 'trial')).toBe('1080p');
+  });
+
+  it('falls back to the plan for anything else', () => {
+    for (const odd of [undefined, '', '4k', '1p', '1080p; drop', '99999p']) expect(startResolution(odd, 'performance')).toBe('2160p');
   });
 });

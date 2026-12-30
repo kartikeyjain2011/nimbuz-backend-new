@@ -19,6 +19,7 @@ const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
  * Short-lived HMAC ticket the browser hands to the streaming agent / signaling server.
  * STREAM_TOKEN_SECRET must be the same "stream ticket secret" the agent reads from the vault.
  * Format: base64url(json).base64url(hmac-sha256(secret, part1)).
+ * With STREAM_PASS_PER_PC=true every PC has a secret of its own, made from ours: what one PC knows is worth nothing on another.
  */
 @Injectable()
 export class StreamTokenService {
@@ -28,22 +29,52 @@ export class StreamTokenService {
     return this.config.getOrThrow<string>('STREAM_TOKEN_SECRET');
   }
 
+  /** The secret of one PC, for its own settings. Null when all PCs share ours, which never leaves the vault. */
+  ownSecret(vm: string) {
+    return this.config.get<string>('STREAM_PASS_PER_PC') === 'true' ? createHmac('sha256', this.secret).update(`stream-pass:${vm}`).digest('hex') : null;
+  }
+
+  private sign(body: string, vm: unknown) {
+    return createHmac('sha256', (typeof vm === 'string' && this.ownSecret(vm)) || this.secret).update(body).digest();
+  }
+
   issue(claims: Omit<StreamClaims, 'exp'>, ttlSeconds = 120) {
     const body = b64url(JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) + ttlSeconds }));
-    return `${body}.${b64url(createHmac('sha256', this.secret).update(body).digest())}`;
+    return `${body}.${b64url(this.sign(body, claims.vm))}`;
   }
 
   verify(token: string): StreamClaims | null {
-    const [body, sig] = token.split('.');
-    if (!body || !sig) return null;
-    const expected = createHmac('sha256', this.secret).update(body).digest();
-    const given = Buffer.from(sig, 'base64url');
-    if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
+    const looked = this.inspect(token);
+    return looked.reason === 'ok' ? looked.claims : null;
+  }
+
+  /** Why a pass was refused. An expired pass still carries its claims; a bad signature does not. */
+  inspect(token: string): { claims: StreamClaims | null; reason: 'ok' | 'malformed' | 'bad_signature' | 'expired' } {
+    const parts = token.split('.');
+    const [body, sig] = parts;
+    if (!body || !sig || parts.length !== 2) return { claims: null, reason: 'malformed' };
+    // which PC it is for has to be read before the check, because that decides the secret. Nothing else is believed until then
+    let vm: unknown;
+    try {
+      vm = (JSON.parse(Buffer.from(body, 'base64url').toString()) as { vm?: unknown } | null)?.vm;
+    } catch {
+      /* checked below */
+    }
+    const expected = this.sign(body, vm);
+    let given: Buffer;
+    try {
+      given = Buffer.from(sig, 'base64url');
+    } catch {
+      return { claims: null, reason: 'malformed' };
+    }
+    if (expected.length !== given.length || !timingSafeEqual(expected, given)) return { claims: null, reason: 'bad_signature' };
     try {
       const claims = JSON.parse(Buffer.from(body, 'base64url').toString()) as StreamClaims;
-      return claims.exp > Date.now() / 1000 ? claims : null;
+      if (!claims?.sid || !claims.uid || typeof claims.exp !== 'number') return { claims: null, reason: 'malformed' };
+      if (claims.exp <= Date.now() / 1000) return { claims, reason: 'expired' };
+      return { claims, reason: 'ok' };
     } catch {
-      return null;
+      return { claims: null, reason: 'malformed' };
     }
   }
 

@@ -1,7 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PlanId } from '@prisma/client';
-import { PLAN_ORDER, tier as tierIndex } from '../common/plans';
 import { KubeService, type VirtualMachine } from './kube.service';
 
 export const LABEL = {
@@ -14,19 +13,37 @@ export const ANN = {
   lease: 'nimbus.io/lease',
   user: 'nimbus.io/lease-user',
   at: 'nimbus.io/leased-at',
+  /** read by the guest on the next stream start; writing them does not restart a running stream */
+  session: 'nimbus.io/session-id',
+  vm: 'nimbus.io/vm-id',
 } as const;
 
 /** { "mumbai": { "basic": 4, "pro": 2, "premium": 1, "ultimate": 1 } } */
 type PoolConfig = Record<string, Partial<Record<PlanId, number>>>;
 
-export type LeasedVm = { name: string; ip: string; publicIp?: string; node?: string; tier: PlanId };
+export type PoolVm = {
+  name: string;
+  region: string;
+  tier: PlanId;
+  publicIp?: string;
+  /** KubeVirt's own word for it: Stopped, Starting, Running, … */
+  state: string;
+  stopped: boolean;
+  /** session it is marked for */
+  lease?: string;
+  leaseStale: boolean;
+  protected: boolean;
+};
 
 /** Set on each VM once: the public IP its agent is reachable on (KubeVirt only reports the pod IP). */
 export const PUBLIC_IP_ANNOTATION = 'nimbus.io/public-ip';
 
-const BOOT_TIMEOUT_MS = 3 * 60_000;
 const STALE_LEASE_MS = 12 * 60 * 60_000;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The cluster says no because it is already so. */
+const ignoring = (status: number) => (e: { status?: number }) => {
+  if (e.status !== status) throw e;
+  return null;
+};
 
 @Injectable()
 export class VmPoolService implements OnModuleInit, OnModuleDestroy {
@@ -39,7 +56,7 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
     private readonly config: ConfigService,
   ) {}
 
-  /** True when the backend is connected to the cluster (otherwise sessions are simulated). */
+  /** True when the backend is connected to the cluster. */
   get enabled() {
     return this.kube.enabled;
   }
@@ -53,10 +70,7 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit() {
-    if (!this.kube.enabled) {
-      this.log.warn('K8S_API_URL / K8S_TOKEN not set — sessions run without real VMs');
-      return;
-    }
+    if (!this.kube.enabled) return;
     void this.reconcile();
     this.timer = setInterval(() => void this.reconcile(), 60_000);
   }
@@ -65,56 +79,62 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
     clearInterval(this.timer);
   }
 
-  /** Lease a stopped VM in the region whose tier ≥ the plan (exact tier first), boot it, wait for an IP. */
-  async acquire(region: string, plan: PlanId, sessionId: string, userId: string): Promise<LeasedVm> {
-    const vms = await this.kube.listVMs(`${LABEL.pool}=gaming,${LABEL.region}=${region}`);
-    const candidates = vms
-      .filter((vm) => !this.protectedVms.has(vm.metadata.name) && !vm.metadata.annotations?.[ANN.lease] && (vm.status?.printableStatus ?? 'Stopped') === 'Stopped')
-      .map((vm) => ({ vm, t: vm.metadata.labels?.[LABEL.tier] as PlanId }))
-      .filter(({ t }) => t && tierIndex(t) >= tierIndex(plan))
-      .sort((a, b) => tierIndex(a.t) - tierIndex(b.t));
-
-    for (const { vm, t } of candidates) {
-      try {
-        await this.kube.patchVM(vm.metadata.name, {
-          metadata: { resourceVersion: vm.metadata.resourceVersion, annotations: { [ANN.lease]: sessionId, [ANN.user]: userId, [ANN.at]: new Date().toISOString() } },
-        });
-      } catch (e) {
-        if ((e as { status?: number }).status === 409) continue; // someone else grabbed it
-        throw e;
-      }
-
-      try {
-        await this.kube.start(vm.metadata.name);
-        const booted = await this.waitForIp(vm.metadata.name);
-        void this.reconcile();
-        return { name: vm.metadata.name, tier: t, publicIp: vm.metadata.annotations?.[PUBLIC_IP_ANNOTATION], ...booted };
-      } catch (e) {
-        this.log.error(`VM ${vm.metadata.name} failed to boot: ${(e as Error).message}`);
-        await this.release(vm.metadata.name).catch(() => {});
-      }
-    }
-    throw new ServiceUnavailableException({ code: 'NO_CAPACITY', message: `No free ${plan}+ rigs in ${region} right now` });
-  }
-
-  private async waitForIp(name: string) {
-    const deadline = Date.now() + BOOT_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      const vmi = await this.kube.getVMI(name);
-      const ip = vmi?.status?.interfaces?.find((i) => i.ipAddress)?.ipAddress;
-      if (vmi?.status?.phase === 'Running' && ip) return { ip: ip.split('/')[0], node: vmi.status.nodeName };
-      if (vmi?.status?.phase === 'Failed') throw new Error('VMI failed');
-      await sleep(3000);
-    }
-    throw new Error('Timed out waiting for VM to boot');
-  }
-
-  /** Stop the VM and return it to the pool. */
-  async release(name: string) {
-    await this.kube.stop(name).catch((e: { status?: number }) => {
-      if (e.status !== 409) throw e; // already stopped
+  /** The machines labelled for the pool, as the cluster sees them right now. */
+  async list(): Promise<PoolVm[]> {
+    const vms = await this.kube.listVMs(`${LABEL.pool}=gaming`);
+    return vms.flatMap((vm) => {
+      const { name, labels, annotations } = vm.metadata;
+      const region = labels?.[LABEL.region];
+      const t = labels?.[LABEL.tier];
+      if (!region || !t || !(t in PlanId)) return [];
+      const state = vm.status?.printableStatus ?? 'Stopped';
+      const at = Date.parse(annotations?.[ANN.at] ?? '');
+      return [{ name, region, tier: t as PlanId, publicIp: annotations?.[PUBLIC_IP_ANNOTATION], state, stopped: state === 'Stopped', lease: annotations?.[ANN.lease], leaseStale: Date.now() - at > STALE_LEASE_MS, protected: this.protectedVms.has(name) }];
     });
-    await this.kube.patchVM(name, { metadata: { annotations: { [ANN.lease]: null, [ANN.user]: null, [ANN.at]: null } } });
+  }
+
+  /**
+   * One step towards a running machine for this session. Our database has already given it to the session, so a mark
+   * left by someone else is out of date. Can be repeated, and carried on by another API process.
+   */
+  async startStep(name: string, sessionId: string, userId: string): Promise<{ ip: string; node?: string } | null> {
+    if (this.protectedVms.has(name)) throw new Error(`${name} is protected (POOL_PROTECTED_VMS)`);
+    const vm = await this.kube.getVM(name);
+    if (vm.metadata.annotations?.[ANN.lease] !== sessionId) {
+      // the template's annotations go to the machine that starts and to its pod: metrics get the session's id from there,
+      // and the stream program can (SESSION_ID and NIMBUS_VM_ID, see deploy/ROLLOUT.md)
+      const names = { [ANN.session]: sessionId, [ANN.vm]: name };
+      const marked = await this.kube
+        .patchVM(name, { metadata: { resourceVersion: vm.metadata.resourceVersion, annotations: { [ANN.lease]: sessionId, [ANN.user]: userId, [ANN.at]: new Date().toISOString() } }, spec: { template: { metadata: { annotations: names } } } })
+        .catch(ignoring(409));
+      if (!marked) return null; // changed in the meantime: look again next time
+    }
+    const vmi = await this.kube.getVMI(name);
+    if (vmi?.status?.phase === 'Failed') throw new Error('the machine crashed while starting');
+    const ip = vmi?.status?.interfaces?.find((i) => i.ipAddress)?.ipAddress;
+    if (vmi?.status?.phase === 'Running' && ip) return { ip: ip.split('/')[0], node: vmi.status.nodeName };
+    if (!vmi && (vm.status?.printableStatus ?? 'Stopped') === 'Stopped') await this.kube.start(name).catch(ignoring(409)); // 409: it is starting already
+    return null;
+  }
+
+  /** The machine isn't running (any more), whether or not it is still in the pool. */
+  async isDown(name: string) {
+    const phase = (await this.kube.getVMI(name))?.status?.phase;
+    return !phase || phase === 'Failed' || phase === 'Succeeded';
+  }
+
+  /** One step towards a machine that is off and unmarked. True when it is. */
+  async stopStep(name: string): Promise<boolean> {
+    if (this.protectedVms.has(name)) return true;
+    const vm = await this.kube.getVM(name).catch(ignoring(404));
+    if (!vm) return true;
+    const state = vm.status?.printableStatus ?? 'Stopped';
+    if (state !== 'Stopped') {
+      if (state !== 'Stopping') await this.kube.stop(name).catch(ignoring(409)); // 409: it is stopping already
+      return false;
+    }
+    if (vm.metadata.annotations?.[ANN.lease]) await this.kube.patchVM(name, { metadata: { resourceVersion: vm.metadata.resourceVersion, annotations: { [ANN.lease]: null, [ANN.user]: null, [ANN.at]: null } } });
+    return true;
   }
 
   /** Free/total VMs per region and tier, for capacity display and queue ETAs. */
@@ -133,28 +153,11 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
     return out;
   }
 
-  /** Free rigs that can serve a plan in a region (tier ≥ plan). */
-  async freeFor(region: string, plan: PlanId) {
-    const cap = await this.capacity();
-    if (!cap) return null;
-    return PLAN_ORDER.filter((t) => tierIndex(t) >= tierIndex(plan)).reduce((n, t) => n + (cap[region]?.[t]?.free ?? 0), 0);
-  }
-
-  /** Keep the pool at the configured size, and recover leases that were never released. */
+  /** Keep the pool at the configured size (VM_CREATE_MODE=clone only). */
   async reconcile() {
     if (this.reconciling || !this.kube.enabled) return;
     this.reconciling = true;
     try {
-      const vms = await this.kube.listVMs(`${LABEL.pool}=gaming`);
-
-      for (const vm of vms) {
-        const at = vm.metadata.annotations?.[ANN.at];
-        if (at && Date.now() - Date.parse(at) > STALE_LEASE_MS) {
-          this.log.warn(`Reclaiming stale lease on ${vm.metadata.name}`);
-          await this.release(vm.metadata.name).catch(() => {});
-        }
-      }
-
       // Default "adopt" mode: the pool is your existing VMs (NVMesh disks with games installed) — never create any.
       if (this.config.get('VM_CREATE_MODE') !== 'clone') return;
       if (!this.config.get('GOLDEN_IMAGE_PVC') && !this.config.get('SOURCE_DISK_PVC')) {
@@ -162,13 +165,18 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
+      const vms = await this.kube.listVMs(`${LABEL.pool}=gaming`);
       for (const [region, tiers] of Object.entries(this.pool)) {
         for (const [t, want] of Object.entries(tiers) as [PlanId, number][]) {
-          const have = vms.filter((vm) => vm.metadata.labels?.[LABEL.region] === region && vm.metadata.labels?.[LABEL.tier] === t).length;
-          for (let i = have; i < want; i++) {
-            const vm = this.template(region, t);
-            this.log.log(`Creating pool VM ${vm.metadata.name}`);
-            await this.kube.createVM(vm).catch((e) => this.log.error(`create failed: ${(e as Error).message}`));
+          const mine = vms.filter((vm) => vm.metadata.labels?.[LABEL.region] === region && vm.metadata.labels?.[LABEL.tier] === t);
+          const names = new Set(mine.map((vm) => vm.metadata.name));
+          // numbered, so two API processes that do this at once ask for the same names and the cluster refuses the second
+          for (let n = 1, missing = want - mine.length; missing > 0; n++) {
+            const name = `nimbus-${region}-${t}-${n}`;
+            if (names.has(name)) continue;
+            missing--;
+            this.log.log(`Creating pool VM ${name}`);
+            await this.kube.createVM(this.template(name, region, t)).catch((e: Error & { status?: number }) => e.status !== 409 && this.log.error(`create failed: ${e.message}`));
           }
         }
       }
@@ -212,8 +220,7 @@ export class VmPoolService implements OnModuleInit, OnModuleDestroy {
    *   GAME_LIBRARY_MODE=none   → games live on the boot disk
    * The games disk keeps serial NIMBUSGAME so Windows maps it to the same drive letter as on the golden VM.
    */
-  private template(region: string, tier: PlanId): VirtualMachine {
-    const name = `nimbus-${region}-${tier}-${Math.random().toString(36).slice(2, 8)}`;
+  private template(name: string, region: string, tier: PlanId): VirtualMachine {
     const ns = this.kube.namespace;
     const bootClass = this.config.get('K8S_STORAGE_CLASS') ?? 'nvmesh-raid10';
     const source = this.config.get<string>('GOLDEN_IMAGE_PVC') || this.config.getOrThrow<string>('SOURCE_DISK_PVC');

@@ -1,0 +1,56 @@
+# The PC on which the shared Windows disk is prepared: trimmed, locked and sealed. It works on the copy
+# (windows-shared-v1-build) and never on the original (golden-windows-v1-rw). Its labels are its own, so none of the
+# public addresses of the original PC lead here. Started by hand, switched off when the disk is sealed.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: windows-shared-build
+  namespace: gaming
+  labels: { app.kubernetes.io/part-of: nimbuz, nimbuz.com/purpose: shared-windows-build }
+spec:
+  runStrategy: Manual
+  template:
+    metadata:
+      labels: { nimbuz.com/purpose: shared-windows-build }
+    spec:
+      architecture: amd64
+      nodeSelector: { kubernetes.io/hostname: 10.0.2.15, nimbusplay.com/node-role: gaming }
+      tolerations: [{ key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }]
+      terminationGracePeriodSeconds: 180
+      dnsPolicy: None
+      dnsConfig: { nameservers: [1.1.1.1, 8.8.8.8], options: [{ name: ndots, value: "1" }] }
+      domain:
+        clock:
+          utc: {}
+          timer: { hpet: { present: false }, hyperv: {}, pit: { tickPolicy: delay }, rtc: { tickPolicy: catchup } }
+        cpu: { cores: 16, sockets: 1, threads: 1, maxSockets: 1, model: host-passthrough, dedicatedCpuPlacement: true }
+        machine: { type: q35 }
+        memory: { guest: 64Gi }
+        resources: { requests: { memory: 64Gi }, limits: { memory: 64Gi } }
+        firmware: { bootloader: { efi: { secureBoot: true } } }
+        features:
+          acpi: {}
+          apic: {}
+          smm: { enabled: true }
+          hyperv:
+            { frequencies: {}, ipi: {}, reenlightenment: {}, relaxed: {}, reset: {}, runtime: {}, spinlocks: { spinlocks: 8191 }, synic: {}, synictimer: { direct: { enabled: true } }, tlbflush: { enabled: true }, vapic: {}, vpindex: {} }
+        devices:
+          autoattachMemBalloon: false
+          blockMultiQueue: true
+          networkInterfaceMultiqueue: true
+          tpm: {}
+          disks:
+            # Through the server's memory, never direct: NVMesh answers a direct request with "I/O error" when the memory
+            # behind it isn't aligned to 4 KB, and Windows sends such requests. Measured on 10.0.2.15, 2026-12-28.
+            - { name: windows, bootOrder: 1, cache: writeback, io: threads, blockSize: { matchVolume: { enabled: true } }, disk: { bus: virtio } }
+            # Windows remembers a disk by its serial number: this is how the game library gets the letter F: on every PC
+            - { name: library, serial: NIMBUSGAME, cache: writeback, io: threads, blockSize: { matchVolume: { enabled: true } }, disk: { bus: virtio } }
+          gpus: [{ name: gpu0, deviceName: nvidia.com/NVIDIA_L40S-16Q, virtualGPUOptions: { display: { enabled: false } } }]
+          inputs: [{ name: tablet, bus: usb, type: tablet }]
+          interfaces: [{ name: default, masquerade: {}, model: virtio }]
+      networks: [{ name: default, pod: {} }]
+      volumes:
+        - name: windows
+          persistentVolumeClaim: { claimName: windows-shared-v1-build }
+        - name: library
+          persistentVolumeClaim: { claimName: game-library-build }

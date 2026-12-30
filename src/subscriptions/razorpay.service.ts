@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { BadGatewayException, Injectable } from '@nestjs/common';
+import { BadGatewayException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BILLING_MONTHS, PLANS, price, type ActivePlanId } from '../common/plans';
 
@@ -27,8 +27,13 @@ const safeEqual = (a: string, b: string) => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
+/** What customers read. Razorpay's own words ("Authentication failed") are about us, not about them; they go to the log. */
+const UNAVAILABLE = { code: 'PAYMENTS_UNAVAILABLE', message: "Payments aren't available right now. Please try again later." };
+const REFUSED = { code: 'PAYMENT_REFUSED', message: "This payment couldn't be processed. Please try again, or contact support." };
+
 @Injectable()
 export class RazorpayService {
+  private readonly log = new Logger(RazorpayService.name);
   private readonly planCache = new Map<string, string>();
   constructor(private readonly config: ConfigService) {}
 
@@ -38,10 +43,20 @@ export class RazorpayService {
 
   private async rz<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     const auth = Buffer.from(`${this.keyId}:${this.config.getOrThrow<string>('RAZORPAY_KEY_SECRET')}`).toString('base64');
-    const res = await fetch(`${API}${path}`, { method, headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) });
-    const json = (await res.json().catch(() => ({}))) as { error?: { description?: string } };
-    if (!res.ok) throw new BadGatewayException(json.error?.description ?? `Razorpay request failed (${res.status})`);
-    return json as T;
+    let res: Response;
+    try {
+      res = await fetch(`${API}${path}`, { method, headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000) });
+    } catch (e) {
+      this.log.error(`${method} ${path}: Razorpay can't be reached: ${(e as Error).message}`);
+      throw new ServiceUnavailableException(UNAVAILABLE);
+    }
+    const json = (await res.json().catch(() => ({}))) as { error?: { code?: string; description?: string; field?: string } };
+    if (res.ok) return json as T;
+    const { code, description, field } = json.error ?? {};
+    this.log.error(`${method} ${path}: Razorpay answered ${res.status} ${code ?? ''} ${description ?? ''}${field ? ` (${field})` : ''}${res.status === 401 ? ' — check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET' : ''}`);
+    // our keys, too many requests, or trouble at their end: nothing the customer can do about it
+    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) throw new ServiceUnavailableException(UNAVAILABLE);
+    throw new BadGatewayException(REFUSED);
   }
 
   /**
