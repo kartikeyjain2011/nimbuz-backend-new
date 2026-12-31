@@ -3,6 +3,9 @@ import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
 import type { AuthUser } from '../auth/auth';
 
+/** Our own team: Clerk user ids in ADMIN_USER_IDS, separated by commas. */
+export const isAdmin = (userId: string, env: NodeJS.ProcessEnv = process.env) => !!userId && (env.ADMIN_USER_IDS ?? '').split(',').some((id) => id.trim() === userId);
+
 /** Only the accounts in ADMIN_USER_IDS. */
 @Injectable()
 export class AdminGuard implements CanActivate {

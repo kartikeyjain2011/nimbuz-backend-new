@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, Logger, ServiceUna
 import { PlanId, Prisma, Subscription } from '@prisma/client';
 import { ActivityLog, type NewActivity } from '../activity/activity-log.service';
 import { ClerkService } from '../auth/auth';
+import { isAdmin } from '../common/admin.guard';
 import { ACTIVE_PLANS, activePlan, FOUNDING_LIMIT, GST_RATE, isActivePlan, PLANS, price, tier, type Months } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
@@ -65,9 +66,11 @@ export class SubscriptionsService {
     return this.prisma.subscription.findUnique({ where: { userId } });
   }
 
-  /** Plan the user has paid for right now. Re-checks Razorpay when our copy doesn't grant play (renewal may have gone through). */
+  /** Plan the user has paid for right now. Re-checks Razorpay when our copy doesn't grant play (renewal may have gone through).
+   *  Admins check everything, so they play as Performance without buying it; nothing is stored or charged for that. */
   async plan(userId: string): Promise<PlanId | null> {
     const own = activePlan(await this.current(userId));
+    if (isAdmin(userId)) return own && tier(own) >= tier('performance') ? own : 'performance';
     if (own) return own;
     return activePlan(await this.sync(userId).catch(() => null));
   }
