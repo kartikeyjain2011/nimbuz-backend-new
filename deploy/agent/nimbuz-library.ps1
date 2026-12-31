@@ -932,7 +932,8 @@ function Stop-Others($State, $Programs, $SignedIn) {
 function Get-Facts {
   $s = Read-State
   if (-not $s) { return $null }
-  $facts = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt }
+  # owned: null = the store hasn't said yet. It has to be there from the start: strict mode stops at a value that isn't
+  $facts = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; owned = $null }
   if (Get-Prop $s 'error') { $facts.error = [string]$s.error; return $facts }
   if (Get-Prop $s 'cleaned') { $facts.cleaned = $true; return $facts }
 
