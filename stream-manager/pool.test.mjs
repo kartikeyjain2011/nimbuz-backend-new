@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { KINDS, POOL, Pool, TIER, amount, machine, place, plan, room } from './pool.mjs';
 
-const G8 = KINDS.standard.gpu, G16 = KINDS.performance.gpu, GI = 1024 ** 3;
-const node = (name, { ready = 'True', cordoned = false } = {}) => ({ metadata: { name, labels: { 'kubernetes.io/hostname': name } }, spec: { unschedulable: cordoned }, status: { conditions: [{ type: 'Ready', status: ready }, { type: 'DiskPressure', status: 'False' }], allocatable: { cpu: '220', memory: '1027915200Ki', [G8]: '12', [G16]: '6' } } });
+const STD = KINDS.standard.gpu, PERF = KINDS.performance.gpu, GI = 1024 ** 3;
+const node = (name, { ready = 'True', cordoned = false } = {}) => ({ metadata: { name, labels: { 'kubernetes.io/hostname': name } }, spec: { unschedulable: cordoned }, status: { conditions: [{ type: 'Ready', status: ready }, { type: 'DiskPressure', status: 'False' }], allocatable: { cpu: '220', memory: '1027915200Ki', [STD]: '16', [PERF]: '4' } } });
 const three = () => room([node('a'), node('b'), node('c')], []);
 const want = (o) => ({ standard: { min: 0, spare: 0, max: 99 }, performance: { min: 0, spare: 0, max: 99 }, ...o });
 
@@ -11,19 +11,26 @@ test('reads amounts the way Kubernetes writes them', () => {
   assert.deepEqual(['220', '223263m', '1Ki', '32Gi', undefined, 'x'].map(amount), [220, 223.263, 1024, 32 * GI, 0, 0]);
 });
 
-test('three nodes hold exactly 54 players, evenly spread, and the 55th is refused, not squeezed in', () => {
-  const { make, short } = plan({ want: want({ standard: { min: 40, max: 99, spare: 0 }, performance: { min: 20, max: 99, spare: 0 } }), pcs: [], nodes: three(), demand: null, now: 0 });
-  assert.equal(make.length, 54);
-  for (const n of ['a', 'b', 'c']) assert.deepEqual([make.filter((m) => m.node === n && m.tier === 'standard').length, make.filter((m) => m.node === n && m.tier === 'performance').length], [12, 6]);
-  assert.deepEqual(short, [{ tier: 'standard', missing: 4 }, { tier: 'performance', missing: 2 }]);
-  assert.equal(new Set(make.map((m) => m.name)).size, 54);
+test('three nodes hold exactly 60 players, 48 + 12, and the 61st is refused, not squeezed in', () => {
+  const cards = (name, std, perf) => { const n = node(name); n.status.allocatable[STD] = String(std); n.status.allocatable[PERF] = String(perf); return n; };
+  const nodes = room([cards('a', 18, 3), cards('b', 12, 6), cards('c', 18, 3)], []);
+  const { make, short } = plan({ want: want({ standard: { min: 50, max: 99, spare: 0 }, performance: { min: 14, max: 99, spare: 0 } }), pcs: [], nodes, demand: null, now: 0, perNode: 21 });
+  assert.deepEqual(['a', 'b', 'c'].map((n) => [make.filter((m) => m.node === n && m.tier === 'standard').length, make.filter((m) => m.node === n && m.tier === 'performance').length]), [[18, 3], [12, 6], [18, 3]]);
+  assert.deepEqual(short, [{ tier: 'standard', missing: 2 }, { tier: 'performance', missing: 2 }]);
+  assert.equal(new Set(make.map((m) => m.name)).size, 60);
+});
+
+test('never more than the limit of a node, even where the cards have room', () => {
+  const w = want({ standard: { min: 16, spare: 0, max: 60 }, performance: { min: 4, spare: 0, max: 60 } });
+  const few = plan({ want: w, pcs: [], nodes: room([node('a')], []), demand: null, now: 0, perNode: 18 });
+  assert.deepEqual([few.make.length, few.short], [18, [{ tier: 'performance', missing: 2 }]]);
 });
 
 test('skips a node that is down or being emptied, and counts what other pods use', () => {
   const pods = [{ spec: { nodeName: 'c', containers: [{ resources: { requests: { cpu: '215' } } }] }, status: { phase: 'Running' } }];
   const nodes = room([node('a', { ready: 'Unknown' }), node('b', { cordoned: true }), node('c')], pods);
-  assert.equal(place(nodes, { cpu: 9, memory: GI, gpu: G8 }), null);
-  assert.equal(place(room([node('a', { ready: 'False' }), node('b')], []), { cpu: 9, memory: GI, gpu: G8 }).name, 'b');
+  assert.equal(place(nodes, { cpu: 9, memory: GI, gpu: STD }), null);
+  assert.equal(place(room([node('a', { ready: 'False' }), node('b')], []), { cpu: 9, memory: GI, gpu: STD }).name, 'b');
 });
 
 test('keeps spares ready while players come, and removes only what stays idle', () => {

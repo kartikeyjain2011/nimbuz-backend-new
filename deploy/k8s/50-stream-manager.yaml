@@ -94,7 +94,11 @@ kind: ConfigMap
 metadata: { name: nimbuz-stream-manager-settings, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
 data:
   GPU_NODES: "10.0.2.15,10.0.2.165,10.0.2.233"
-  POOL: '{"standard":{"min":2,"spare":0,"max":2},"performance":{"min":0,"spare":0,"max":0}}'
+  # 48 Standard (8 GB) and 12 Performance (16 GB): 18 + 3 on 10.0.2.15 and 10.0.2.233, 12 + 6 on 10.0.2.165. pc-small and pc-big
+  # are two of them, so the pool makes 47 + 11. golden-windows-build uses a Performance place on 10.0.2.165 while it is on:
+  # set performance to 10 before it is started. windows-shared-build needs no graphics card, but every PC has to be off for it
+  PCS_PER_NODE: "21"
+  POOL: '{"standard":{"min":47,"spare":0,"max":47},"performance":{"min":11,"spare":0,"max":11}}'
 ---
 # The cluster itself holds the manager to player PCs. Even with a mistake in its code, or in other hands, it can't touch the
 # original Windows (golden-windows-build) or make a PC that could write to a shared disk.

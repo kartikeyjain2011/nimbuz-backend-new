@@ -89,7 +89,7 @@ async function main() {
     log('leading');
     leading = true;
     pcs = api ? names.map((name) => new Pc({ name, kube, api, files, engine, log })) : [];
-    if (env.POOL) pool = new Pool({ kube, want: JSON.parse(env.POOL), nodes: (env.GPU_NODES ?? '').split(',').filter(Boolean), log });
+    if (env.POOL) pool = new Pool({ kube, want: JSON.parse(env.POOL), nodes: (env.GPU_NODES ?? '').split(',').filter(Boolean), perNode: Number(env.PCS_PER_NODE ?? 20), log });
     // also with no PC at all the lead lasts until it is lost
     await Promise.all([new Promise((ok) => (signal.aborted ? ok() : signal.addEventListener('abort', ok))), ...pcs.map((p) => p.run(signal)), pool?.run(signal)]);
     pool = null;

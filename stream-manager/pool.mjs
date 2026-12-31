@@ -12,7 +12,12 @@ const GI = 1024 ** 3;
 /** A node away for this long is taken for lost. Shorter is a hiccup, and its PCs are still running. */
 const LOST_MS = 5 * 60e3;
 
-/** What a PC of each kind gets. `cpu` and `memory` below also count what KubeVirt needs next to the PC itself. */
+/**
+ * What a PC of each kind gets. `cpu` and `memory` below also count what KubeVirt needs next to the PC itself.
+ * A server has 4 cards of 48 GB, and a card holds one size: 6 Standard (8 GB) or 3 Performance (16 GB). Mixed on one card
+ * NVIDIA allows even fewer. So 16 + 4 doesn't fit one server, but 18 + 3, 18 + 3 and 12 + 6 give the same 48 + 12 over three,
+ * and each of them uses the same 192 processors and 768 GB.
+ */
 export const KINDS = {
   standard: { cores: 8, memoryGi: 32, gpu: 'nvidia.com/NVIDIA_L40S-8Q' },
   performance: { cores: 16, memoryGi: 64, gpu: 'nvidia.com/NVIDIA_L40S-16Q' },
@@ -44,21 +49,21 @@ export function room(nodes, pods) {
   });
 }
 
-const fits = (node, w) => node.ok && node.free.cpu >= w.cpu && node.free.memory >= w.memory && (node.free[w.gpu] ?? 0) >= 1;
-const take = (node, w) => { node.free.cpu -= w.cpu; node.free.memory -= w.memory; node.free[w.gpu] -= 1; };
+const fits = (node, w, perNode) => node.ok && (node.count ?? 0) < perNode && node.free.cpu >= w.cpu && node.free.memory >= w.memory && (node.free[w.gpu] ?? 0) >= 1;
+const take = (node, w) => { node.free.cpu -= w.cpu; node.free.memory -= w.memory; node.free[w.gpu] -= 1; node.count = (node.count ?? 0) + 1; };
 
 /** The node for one more PC: the emptiest that has room, so a node that fails takes as few players with it as possible. */
-export function place(nodes, w) {
+export function place(nodes, w, perNode = Infinity) {
   const share = (n) => Math.min(n.free[w.gpu] / n.total[w.gpu], n.free.cpu / n.total.cpu, n.free.memory / n.total.memory);
-  return nodes.filter((n) => fits(n, w)).sort((a, b) => share(b) - share(a) || a.name.localeCompare(b.name))[0] ?? null;
+  return nodes.filter((n) => fits(n, w, perNode)).sort((a, b) => share(b) - share(a) || a.name.localeCompare(b.name))[0] ?? null;
 }
 
 /**
  * What to do now. `want`: { standard: { min, spare, max } }. `demand`: { standard: { inUse, waiting } }, or null = nobody told us,
  * then only the minimum is kept and nothing is removed. `pcs`: [{ name, tier, free, freeSince }].
  */
-export function plan({ want, pcs, nodes, demand, now, idleMs = 15 * 60e3 }) {
-  const left = nodes.map((n) => ({ ...n, free: { ...n.free } }));
+export function plan({ want, pcs, nodes, demand, now, perNode = Infinity, idleMs = 15 * 60e3 }) {
+  const left = nodes.map((n) => ({ ...n, free: { ...n.free }, count: pcs.filter((p) => p.node === n.name).length }));
   const taken = new Set(pcs.map((p) => p.name));
   const make = [], remove = [], short = [];
   for (const [tier, w] of Object.entries(want)) {
@@ -68,7 +73,7 @@ export function plan({ want, pcs, nodes, demand, now, idleMs = 15 * 60e3 }) {
     const d = demand?.[tier];
     const target = Math.min(w.max, Math.max(w.min, d ? d.inUse + d.waiting + w.spare : w.min));
     for (let n = mine.length; n < target; n++) {
-      const node = place(left, kind);
+      const node = place(left, kind, perNode);
       if (!node) { short.push({ tier, missing: target - n }); break; }
       take(node, kind);
       let i = 1;
@@ -142,8 +147,8 @@ export class Pool {
   removed = 0;
   trouble = '';
   /** `demand()`: how many are playing and waiting per kind, or null when nobody can say. `onEvent`: told of everything that is done. */
-  constructor({ kube, want, nodes, demand = async () => null, onEvent = () => {}, log, now = Date.now }) {
-    Object.assign(this, { kube, want, only: new Set(nodes), demand, onEvent, log, now });
+  constructor({ kube, want, nodes, perNode = Infinity, demand = async () => null, onEvent = () => {}, log, now = Date.now }) {
+    Object.assign(this, { kube, want, perNode, only: new Set(nodes), demand, onEvent, log, now });
   }
 
   async look() {
@@ -161,7 +166,7 @@ export class Pool {
     await this.look();
     const demand = await this.demand();
     const free = demand?.free ?? {};
-    const { make, remove, short } = plan({ want: this.want, nodes: this.nodes, demand, now: this.now(), pcs: this.pcs.map((p) => ({ ...p, free: p.name in free, freeSince: free[p.name] ?? Infinity })) });
+    const { make, remove, short } = plan({ want: this.want, perNode: this.perNode, nodes: this.nodes, demand, now: this.now(), pcs: this.pcs.map((p) => ({ ...p, free: p.name in free, freeSince: free[p.name] ?? Infinity })) });
     if (short.length && JSON.stringify(short) !== JSON.stringify(this.short)) this.log(`no room for ${short.map((s) => `${s.missing} ${s.tier}`).join(' and ')}: every node is full`);
     this.short = short;
     for (const pc of this.pcs) await this.#disk(pc); // finishes what a manager that died had begun
