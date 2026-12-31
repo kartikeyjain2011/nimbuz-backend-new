@@ -1,5 +1,5 @@
 import type { PlanId } from '@prisma/client';
-import { tier } from '../common/plans';
+import { takesTurnsPerGame, tier } from '../common/plans';
 
 const MIN = 60_000;
 
@@ -79,7 +79,7 @@ export const UNPAID_WINDOW_MS = 60 * MIN;
 
 /* ---------- who gets a machine ---------- */
 
-export type Waiting = { id: string; kind: string; plan: PlanId };
+export type Waiting = { id: string; kind: string; plan: PlanId; game: string };
 export type FreeRig = { name: string; tier: PlanId };
 
 /**
@@ -87,18 +87,23 @@ export type FreeRig = { name: string; tier: PlanId };
  * Paying players first; a trial player only gets a machine that no paying player in line could use, and never more than
  * `trials` at once. Everyone gets the smallest machine that runs their plan, so the big ones stay free for the plans
  * that need them.
+ * `onePerGame`: Standard and trial players take turns per game, so whoever is served keeps the next one of them out of
+ * that game. `waiting` is then without those whose game is already being played.
  */
-export function assign(waiting: readonly Waiting[], rigs: readonly FreeRig[], room: { seats: number; trials: number }) {
+export function assign(waiting: readonly Waiting[], rigs: readonly FreeRig[], room: { seats: number; trials: number; onePerGame?: boolean }) {
   const free = [...rigs];
+  const taken = new Set<string>();
   const turns: { id: string; rig: string }[] = [];
   let { seats, trials } = room;
   const serve = (p: Waiting) => {
+    if (room.onePerGame && takesTurnsPerGame(p.plan) && taken.has(p.game)) return false;
     let best = -1;
     free.forEach((r, i) => {
       if (tier(r.tier) >= tier(p.plan) && (best < 0 || tier(r.tier) < tier(free[best].tier))) best = i;
     });
     if (best < 0) return false;
     turns.push({ id: p.id, rig: free.splice(best, 1)[0].name });
+    taken.add(p.game);
     seats--;
     return true;
   };
@@ -124,20 +129,25 @@ export const TYPICAL_SESSION_MS = 45 * MIN;
 export function freeIn(rig: RigLoad, now: number, typical: number, trialMs: number): number {
   if (rig.status === 'free') return 0;
   if (rig.status === 'releasing') return Math.max(5_000, rig.statusAt.getTime() + TURNAROUND_MS - now);
-  const s = rig.session;
-  if (!s) return typical + TURNAROUND_MS; // kept for a player who is about to start
+  return sessionLeft(rig.session, now, typical, trialMs) + TURNAROUND_MS;
+}
+
+/** How much longer a player is likely to go on, in ms. No session = their turn has come and they are about to start. */
+export function sessionLeft(s: RigLoad['session'], now: number, typical: number, trialMs: number): number {
+  if (!s) return typical;
   const hardEnd = s.endsAt ? Math.max(0, s.endsAt.getTime() - now) : Infinity;
-  if (s.trial) return Math.min(hardEnd, trialMs) + TURNAROUND_MS;
+  if (s.trial) return Math.min(hardEnd, trialMs);
   const elapsed = now - (s.runningAt ?? s.startedAt).getTime();
   // someone who has already played longer than usual may still go on for a while
-  return Math.min(hardEnd, Math.max(typical - elapsed, typical / 4)) + TURNAROUND_MS;
+  return Math.min(hardEnd, Math.max(typical - elapsed, typical / 4));
 }
 
 /**
  * Expected wait for everyone in line, in ms: plays the line forward on the machines that exist, each one free when its
  * current session is due to end. Null = no machine in this region can run that plan.
+ * `games`: when each game that is being played should be free again, for those who take turns per game; left out = no such rule.
  */
-export function estimateWaits(line: readonly Waiting[], rigs: readonly RigLoad[], opts: { now: number; typical: number; trialMs: number; maxTrials: number; seats: number }) {
+export function estimateWaits(line: readonly Waiting[], rigs: readonly RigLoad[], opts: { now: number; typical: number; trialMs: number; maxTrials: number; seats: number; games?: ReadonlyMap<string, number> }) {
   const { now, typical, trialMs } = opts;
   const pool = rigs
     .map((r) => ({ tier: tier(r.tier), at: freeIn(r, now, typical, trialMs), trial: !!r.session?.trial }))
@@ -149,22 +159,35 @@ export function estimateWaits(line: readonly Waiting[], rigs: readonly RigLoad[]
   const waits = new Map<string, number | null>();
   const next = (plan: PlanId) =>
     pool.reduce<(typeof pool)[number] | null>((best, r) => (r.tier >= tier(plan) && (!best || r.at < best.at || (r.at === best.at && r.tier < best.tier)) ? r : best), null);
-  for (const p of line.filter((x) => x.kind === 'main')) {
-    const rig = next(p.plan);
-    waits.set(p.id, rig && rig.at);
-    if (rig) rig.at += typical + TURNAROUND_MS;
-  }
-  for (const p of line.filter((x) => x.kind === 'trial')) {
-    const rig = next(p.plan);
-    if (!rig || !slots.length) {
-      waits.set(p.id, null);
-      continue;
+  const games = opts.games && new Map(opts.games);
+  const gameAt = (p: Waiting) => (games && takesTurnsPerGame(p.plan) ? (games.get(p.game) ?? 0) : 0);
+  for (const kind of ['main', 'trial']) {
+    const length = kind === 'trial' ? trialMs : typical;
+    const left = line.filter((x) => x.kind === kind);
+    while (left.length) {
+      // whoever can start first is next: someone waiting for their game doesn't hold up the players behind them
+      let first: { i: number; at: number; rig: (typeof pool)[number]; slot: number } | null = null;
+      const looked = new Set<string>();
+      for (let i = 0; i < left.length; i++) {
+        const p = left[i];
+        const same = `${p.plan} ${games ? p.game : ''}`;
+        if (looked.has(same)) continue; // never before the one in front of them
+        looked.add(same);
+        const rig = next(p.plan);
+        if (!rig || (kind === 'trial' && !slots.length)) continue;
+        const slot = kind === 'trial' ? slots.indexOf(Math.min(...slots)) : -1;
+        const at = Math.max(rig.at, gameAt(p), slot < 0 ? 0 : slots[slot]);
+        if (!first || at < first.at) first = { i, at, rig, slot };
+      }
+      if (!first) break;
+      const { i, at, rig, slot } = first;
+      const [p] = left.splice(i, 1);
+      waits.set(p.id, at);
+      rig.at = at + length + TURNAROUND_MS;
+      if (slot >= 0) slots[slot] = at + length;
+      games?.set(p.game, Math.max(games.get(p.game) ?? 0, at + length));
     }
-    const slot = slots.indexOf(Math.min(...slots));
-    const at = Math.max(rig.at, slots[slot]);
-    waits.set(p.id, at);
-    rig.at = at + trialMs + TURNAROUND_MS;
-    slots[slot] = at + trialMs;
+    for (const p of left) waits.set(p.id, null);
   }
   return waits;
 }

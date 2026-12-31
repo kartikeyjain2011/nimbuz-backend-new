@@ -49,6 +49,8 @@ async function api(port) {
   const env = {
     ...passOn, NODE_ENV: 'development', PORT: port, CORS_ORIGINS: ORIGIN, DATABASE_URL: url, STRESS_JWKS: JWKS, MAIL_TRANSPORT: 'log', RATE_LIMIT_PER_MINUTE: 1e7,
     CLERK_SECRET_KEY: 'sk_test_stress', CLERK_PUBLISHABLE_KEY: 'pk_test_c3RyZXNzLmNsZXJrLmFjY291bnRzLmRldiQ', STREAM_TOKEN_SECRET: 's'.repeat(40), INVENTORY_SECRET: 'i'.repeat(40), RAZORPAY_KEY_ID: 'x', RAZORPAY_KEY_SECRET: 'x', RAZORPAY_WEBHOOK_SECRET: 'x',
+    // this run checks who gets a machine; with three games for everyone, players would mostly wait for a game instead
+    ONE_PLAYER_PER_GAME: 'false',
     SIMULATED_RIGS: JSON.stringify(RIGS), TRIAL_MAX_CONCURRENT: MAX_TRIALS, PLAY_TICK_MS: 500 * SLOW, ...(process.env.DB_POOL_MAX && { DB_POOL_MAX: process.env.DB_POOL_MAX }), ACTIVITY_INTERVAL_MS: 300, TRAFFIC_EVERY_SECONDS: 1, TRAFFIC_INCLUDE_TEST: 'true',
     QUEUE_READY_SECONDS: T.hold, QUEUE_PRESENT_SECONDS: T.present, QUEUE_AWAY_SECONDS: T.drop, SESSION_CONNECT_SECONDS: T.connect, SESSION_GRACE_SECONDS: T.grace,
     // The API also reads the .env in this folder. None of it may reach this run: no real machine, no Kafka or Redis unless

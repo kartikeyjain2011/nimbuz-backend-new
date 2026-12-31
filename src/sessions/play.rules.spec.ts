@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { onePlayerPerGame } from '../common/plans';
 import { assign, estimateWaits, failMessage, freeIn, playTimes, toMinutes, Turns, type FreeRig, type RigLoad, type Waiting } from './play.rules';
 
 const MIN = 60_000;
-const main = (id: string, plan: Waiting['plan'] = 'standard'): Waiting => ({ id, kind: 'main', plan });
-const trial = (id: string): Waiting => ({ id, kind: 'trial', plan: 'trial' });
+const main = (id: string, plan: Waiting['plan'] = 'standard', game = id): Waiting => ({ id, kind: 'main', plan, game });
+const trial = (id: string, game = id): Waiting => ({ id, kind: 'trial', plan: 'trial', game });
 const small = (name: string): FreeRig => ({ name, tier: 'standard' });
 const big = (name: string): FreeRig => ({ name, tier: 'performance' });
 const plenty = { seats: 99, trials: 99 };
@@ -37,6 +38,26 @@ describe('who gets a machine', () => {
   });
 });
 
+describe('one player per game', () => {
+  const rigs = [big('r1'), big('r2'), big('r3')];
+  const rule = { ...plenty, onePerGame: true };
+  const ids = (line: Waiting[], room = rule) => assign(line, rigs, room).map((t) => t.id);
+
+  it('lets one Standard or trial player into a game, Standard first, and never holds up other games', () => {
+    expect(ids([trial('t', 'gta'), main('a', 'standard', 'gta'), main('b', 'standard', 'gta'), main('c', 'standard', 'fifa')])).toEqual(['a', 'c']);
+  });
+
+  it('never makes Performance wait for a game', () => {
+    expect(ids([main('p', 'performance', 'gta'), main('q', 'performance', 'gta'), main('a', 'standard', 'gta')])).toEqual(['p', 'q']);
+  });
+
+  it('can be switched off', () => {
+    expect(ids([main('a', 'standard', 'gta'), main('b', 'standard', 'gta')], { ...plenty, onePerGame: false })).toEqual(['a', 'b']);
+    expect(onePlayerPerGame({})).toBe(true);
+    expect(onePlayerPerGame({ ONE_PLAYER_PER_GAME: 'false' })).toBe(false);
+  });
+});
+
 describe('how long it takes', () => {
   const now = Date.parse('2026-12-24T12:00:00Z');
   const ago = (min: number) => new Date(now - min * MIN);
@@ -64,6 +85,16 @@ describe('how long it takes', () => {
     expect(estimateWaits([main('a')], [], opts).get('a')).toBeNull();
     expect(toMinutes(null)).toBeNull();
     expect(toMinutes(10_000)).toBe(1);
+  });
+
+  it('waits for the game as well as for a machine, without holding up the next player', () => {
+    const free: RigLoad = { tier: 'performance', status: 'free', statusAt: ago(1) };
+    const line = [main('a', 'standard', 'gta'), main('b', 'standard', 'gta'), main('p', 'performance', 'gta'), main('c', 'standard', 'fifa')];
+    const waits = estimateWaits(line, [free, free, free, free], { ...opts, games: new Map([['gta', 20 * MIN]]) });
+    expect(waits.get('p')).toBe(0);
+    expect(waits.get('c')).toBe(0);
+    expect(waits.get('a')).toBe(45 * MIN); // the Performance player who goes in now is in the game too
+    expect(waits.get('b')).toBe(90 * MIN);
   });
 
   it('puts trials behind the paying players', () => {

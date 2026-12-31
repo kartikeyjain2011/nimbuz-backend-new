@@ -55,6 +55,12 @@ export function trialPrice() {
 }
 export const tier = (p: PlanId) => RANK[p];
 
+/** Standard and trial players take turns per game: one of them waits while someone else plays it. Performance never waits for a game. */
+export const takesTurnsPerGame = (plan: PlanId) => RANK[plan] < 1;
+export const TURN_PLANS = (Object.keys(RANK) as PlanId[]).filter(takesTurnsPerGame);
+/** The rule above can be switched off (ONE_PLAYER_PER_GAME=false). Read when a service is created, after Vault has loaded. */
+export const onePlayerPerGame = (env: NodeJS.ProcessEnv = process.env) => !/^(false|0|off|no)$/i.test(env.ONE_PLAYER_PER_GAME?.trim() ?? '');
+
 /** May this plan choose its own picture? Standard and the trial play at one fixed size and frame rate; Performance chooses. */
 export const choosesPicture = (plan: PlanId) => RANK[plan] >= 1;
 

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { Game, PlanId, Prisma } from '@prisma/client';
 import { Observable } from 'rxjs';
-import { current, PLANS, tier, TRIAL } from '../common/plans';
+import { current, onePlayerPerGame, PLANS, takesTurnsPerGame, tier, TRIAL, TURN_PLANS } from '../common/plans';
 import { GamesService } from '../games/games.service';
 import { RigsService } from '../infra/rigs.service';
 import { MetricsService } from '../metrics/metrics.service';
@@ -14,7 +14,7 @@ import { StoresService } from '../stores/stores.service';
 import { TrialService } from '../subscriptions/trial.service';
 import { UsersService } from '../users/users.service';
 import { ActivityLog } from '../activity/activity-log.service';
-import { assign, estimateWaits, KEEPS_PLACE, playTimes, toMinutes, Turns, TYPICAL_SESSION_MS, UNPAID_MS, UNPAID_WINDOW_MS, type RigLoad, type Waiting } from './play.rules';
+import { assign, estimateWaits, KEEPS_PLACE, playTimes, sessionLeft, toMinutes, Turns, TYPICAL_SESSION_MS, UNPAID_MS, UNPAID_WINDOW_MS, type RigLoad, type Waiting } from './play.rules';
 import { UsageService, type Usage } from './usage.service';
 
 const OPEN = ['waiting', 'ready'] as const;
@@ -26,6 +26,8 @@ const REFRESH_MS = 2_000;
 /** A page that was closed counts as present a moment longer, so a refresh doesn't lose a turn. */
 const REFRESH_GRACE_MS = 15_000;
 const BOARD_MS = 1_000;
+/** Database lock for "who may play which game": games are shared by all regions, a region's own lock isn't enough. */
+const GAME_LOCK = 7_240_311;
 
 const onPage = {
   game: { select: { slug: true, title: true, backdrop: true } },
@@ -33,7 +35,9 @@ const onPage = {
   session: { select: { id: true, status: true } },
 } as const satisfies Prisma.QueueEntryInclude;
 type EntryOnPage = Prisma.QueueEntryGetPayload<{ include: typeof onPage }>;
-type Place = { position: number; etaMinutes: number | null };
+/** game_busy = someone else is playing this game; no_machine = every machine is taken */
+type WaitReason = 'game_busy' | 'no_machine';
+type Place = { position: number; etaMinutes: number | null; waitReason: WaitReason };
 type Line = { kind: 'main' | 'trial'; plan: PlanId; priority: number; trialPassId: string | null };
 type Closed = { id: string; userId: string; regionId: string; kind: string; trialPassId: string | null; gameSlug: string; waited: number; hadTurn: boolean; rig: string | null };
 
@@ -45,6 +49,7 @@ type Closed = { id: string; userId: string; regionId: string; kind: string; tria
 export class QueueService implements OnModuleDestroy {
   private readonly log = new Logger(QueueService.name);
   private readonly t = playTimes();
+  private readonly onePerGame = onePlayerPerGame();
   /** how often "still here" is written down: a few times within the time that counts as present */
   private readonly touchEvery = Math.min(10_000, this.t.present / 4);
   private readonly turns = new Turns();
@@ -257,21 +262,28 @@ export class QueueService implements OnModuleDestroy {
     if (region.late) await this.close(tx, turnOver, 'expired', 'not_started');
     if (region.gone) await this.close(tx, away, 'expired', 'away');
 
-    // the free machines (locked), what is in use, and the first few of every plan: there are only so many machines
+    // two regions must not let someone into the same game at once. Always taken after the region's lock, and what others did is seen from here on
+    if (this.onePerGame) await tx.$queryRaw`SELECT 1 AS ok FROM pg_advisory_xact_lock(${GAME_LOCK}::bigint)`;
+
+    // the free machines (locked), what is in use, and the first few of every plan: there are only so many machines.
+    // Of players who take turns in a game only the first counts, and none while it is being played: they don't hold up the others
     const [now] = await tx.$queryRaw<{ free: { name: string; tier: PlanId }[] | null; busy: number; trials: number; waiting: Waiting[] | null }[]>`
       WITH free AS MATERIALIZED (SELECT "name", "tier", "statusAt" FROM "Rig" WHERE "regionId" = ${regionId} AND "status" = 'free' ORDER BY "statusAt", "name" FOR NO KEY UPDATE),
       used AS (
         SELECT e."kind" = 'trial' OR s."trialPassId" IS NOT NULL AS trial
         FROM "Rig" r LEFT JOIN "QueueEntry" e ON e."id" = r."queueEntryId" LEFT JOIN "PlaySession" s ON s."id" = r."sessionId"
         WHERE r."regionId" = ${regionId} AND r."status" IN ('held', 'in_use')),
+      here AS (
+        SELECT e."id", e."kind", e."plan", e."gameSlug", e."priority", e."queuedAt", row_number() OVER (PARTITION BY e."kind", e."plan", e."gameSlug" ORDER BY e."priority" DESC, e."queuedAt", e."id") AS same
+        FROM "QueueEntry" e WHERE e."regionId" = ${regionId} AND e."status" = 'waiting' AND e."lastSeenAt" >= clock_timestamp() - ${ms(this.t.present)} AND NOT ${this.gameBusy()}),
       line AS (
-        SELECT "id", "kind", "plan", "priority", "queuedAt", row_number() OVER (PARTITION BY "kind", "plan" ORDER BY "priority" DESC, "queuedAt", "id") AS n
-        FROM "QueueEntry" WHERE "regionId" = ${regionId} AND "status" = 'waiting' AND "lastSeenAt" >= clock_timestamp() - ${ms(this.t.present)})
+        SELECT *, row_number() OVER (PARTITION BY "kind", "plan" ORDER BY "priority" DESC, "queuedAt", "id") AS n
+        FROM here WHERE same = 1 OR NOT ${this.takesTurns(Prisma.sql`here`)})
       SELECT (SELECT jsonb_agg(jsonb_build_object('name', "name", 'tier', "tier") ORDER BY "statusAt", "name") FROM free) AS free,
         (SELECT count(*) FROM used)::int AS busy, (SELECT count(*) FROM used WHERE trial)::int AS trials,
-        (SELECT jsonb_agg(jsonb_build_object('id', "id", 'kind', "kind", 'plan', "plan") ORDER BY "priority" DESC, "queuedAt", "id") FROM line WHERE n <= (SELECT count(*) FROM free)) AS waiting`;
+        (SELECT jsonb_agg(jsonb_build_object('id', "id", 'kind', "kind", 'plan', "plan", 'game', "gameSlug") ORDER BY "priority" DESC, "queuedAt", "id") FROM line WHERE n <= (SELECT count(*) FROM free)) AS waiting`;
     if (!now.free || !now.waiting) return false;
-    const turns = assign(now.waiting, now.free, { seats: region.capacity - now.busy, trials: TRIAL.maxConcurrent - now.trials });
+    const turns = assign(now.waiting, now.free, { seats: region.capacity - now.busy, trials: TRIAL.maxConcurrent - now.trials, onePerGame: this.onePerGame });
     if (!turns.length) return false;
 
     const called = await tx.$queryRaw<{ id: string; userId: string; kind: string; trialPassId: string | null; gameSlug: string; rig: string; readyExpiresAt: Date; waited: number }[]>`
@@ -293,13 +305,25 @@ export class QueueService implements OnModuleDestroy {
     return called.length < turns.length;
   }
 
+  /** Does this place in line (table `e`) belong to a player who takes turns per game? */
+  private takesTurns(e: Prisma.Sql) {
+    return this.onePerGame ? Prisma.sql`(${e}."plan"::text = ANY(${TURN_PLANS}::text[]))` : Prisma.sql`false`;
+  }
+
+  /** The same, and their game is being played (or about to be), in any region and by anyone. */
+  private gameBusy() {
+    return Prisma.sql`(${this.takesTurns(Prisma.sql`e`)} AND (
+      EXISTS (SELECT 1 FROM "PlaySession" p WHERE p."gameSlug" = e."gameSlug" AND p."status" IN ('starting', 'running'))
+      OR EXISTS (SELECT 1 FROM "QueueEntry" o WHERE o."gameSlug" = e."gameSlug" AND o."status" = 'ready')))`;
+  }
+
   /** Regions where time has passed something by: a turn not taken, a player gone, a free machine and someone for it. */
   async promoteDue() {
     const due = await this.prisma.$queryRaw<{ regionId: string }[]>`
       SELECT DISTINCT e."regionId" FROM "QueueEntry" e
       WHERE (e."status" = 'ready' AND e."readyExpiresAt" <= clock_timestamp())
         OR (e."status" = 'waiting' AND e."lastSeenAt" < clock_timestamp() - ${ms(this.t.drop)})
-        OR (e."status" = 'waiting' AND e."lastSeenAt" >= clock_timestamp() - ${ms(this.t.present)} AND EXISTS (SELECT 1 FROM "Rig" r WHERE r."regionId" = e."regionId" AND r."status" = 'free'))`;
+        OR (e."status" = 'waiting' AND e."lastSeenAt" >= clock_timestamp() - ${ms(this.t.present)} AND EXISTS (SELECT 1 FROM "Rig" r WHERE r."regionId" = e."regionId" AND r."status" = 'free') AND NOT ${this.gameBusy()})`;
     await Promise.all(due.map((r) => this.promote(r.regionId)));
   }
 
@@ -323,7 +347,7 @@ export class QueueService implements OnModuleDestroy {
     let place = e.status === 'waiting' ? (await this.places(e.regionId)).get(e.id) : undefined;
     if (e.status === 'waiting' && !place) place = (await this.places(e.regionId, true)).get(e.id); // joined a moment ago
     const { session, ...entry } = e;
-    return { ...entry, position: place?.position ?? 0, etaMinutes: place ? place.etaMinutes : e.status === 'waiting' ? null : 0, sessionId: session?.id ?? null, serverTime: new Date().toISOString() };
+    return { ...entry, position: place?.position ?? 0, etaMinutes: place ? place.etaMinutes : e.status === 'waiting' ? null : 0, waitReason: place?.waitReason ?? null, instant: this.onePerGame && !takesTurnsPerGame(e.plan), sessionId: session?.id ?? null, serverTime: new Date().toISOString() };
   }
 
   /** Everyone's position and expected wait in a region, worked out once a second at most, however many are waiting. */
@@ -337,16 +361,38 @@ export class QueueService implements OnModuleDestroy {
   }
 
   private async loadPlaces(regionId: string) {
-    const [line, rigs, region, typical] = await Promise.all([
-      this.prisma.$queryRaw<Waiting[]>`SELECT "id", "kind", "plan" FROM "QueueEntry" WHERE "regionId" = ${regionId} AND "status" = 'waiting' ORDER BY "priority" DESC, "queuedAt", "id"`,
+    const [line, rigs, region, typical, played] = await Promise.all([
+      this.prisma.$queryRaw<Waiting[]>`SELECT "id", "kind", "plan", "gameSlug" AS game FROM "QueueEntry" WHERE "regionId" = ${regionId} AND "status" = 'waiting' ORDER BY "priority" DESC, "queuedAt", "id"`,
       this.prisma.rig.findMany({ where: { regionId, status: { not: 'offline' } }, include: { session: { select: { trialPassId: true, startedAt: true, runningAt: true, endsAt: true } } } }),
       this.prisma.region.findUnique({ where: { id: regionId }, select: { capacity: true } }),
       this.typicalSession(regionId),
+      this.onePerGame ? this.gamesPlayed() : [],
     ]);
     const loads = rigs.map((r) => ({ tier: r.tier, status: r.status, statusAt: r.statusAt, session: r.session && { ...r.session, trial: !!r.session.trialPassId } }) as RigLoad);
-    const waits = estimateWaits(line, loads, { now: Date.now(), typical, trialMs: TRIAL.minutes * 60_000, maxTrials: TRIAL.maxConcurrent, seats: region?.capacity ?? 0 });
+    const now = Date.now(), trialMs = TRIAL.minutes * 60_000;
+    const games = new Map<string, number>();
+    for (const p of played) games.set(p.game, Math.max(games.get(p.game) ?? 0, sessionLeft(p.session, now, p.session || !p.trial ? typical : trialMs, trialMs)));
+    const waits = estimateWaits(line, loads, { now, typical, trialMs, games: this.onePerGame ? games : undefined, maxTrials: TRIAL.maxConcurrent, seats: region?.capacity ?? 0 });
     const ahead: Record<string, number> = {};
-    return new Map(line.map((e) => [e.id, { position: (ahead[e.kind] = (ahead[e.kind] ?? 0) + 1), etaMinutes: toMinutes(waits.get(e.id) ?? null) }]));
+    const places = new Map<string, Place>();
+    // paying players first, as in assign(): a trial player waiting for a game has them in front as well
+    for (const e of [...line.filter((x) => x.kind === 'main'), ...line.filter((x) => x.kind !== 'main')]) {
+      const inLine = (ahead[e.kind] = (ahead[e.kind] ?? 0) + 1);
+      const turns = this.onePerGame && takesTurnsPerGame(e.plan);
+      const forGame = turns ? (ahead[`game ${e.game}`] = (ahead[`game ${e.game}`] ?? 0) + 1) : 0;
+      const busy = turns && games.has(e.game);
+      places.set(e.id, { position: busy ? forGame : inLine, etaMinutes: toMinutes(waits.get(e.id) ?? null), waitReason: busy ? 'game_busy' : 'no_machine' });
+    }
+    return places;
+  }
+
+  /** Every game someone is in, or has a machine ready for, whatever the region. */
+  private async gamesPlayed(): Promise<{ game: string; trial: boolean; session: RigLoad['session'] }[]> {
+    const [sessions, ready] = await Promise.all([
+      this.prisma.playSession.findMany({ where: { status: { in: [...LIVE] } }, select: { gameSlug: true, trialPassId: true, startedAt: true, runningAt: true, endsAt: true } }),
+      this.prisma.queueEntry.findMany({ where: { status: 'ready' }, select: { gameSlug: true, kind: true } }),
+    ]);
+    return [...sessions.map((s) => ({ game: s.gameSlug, trial: !!s.trialPassId, session: { ...s, trial: !!s.trialPassId } })), ...ready.map((e) => ({ game: e.gameSlug, trial: e.kind === 'trial', session: null }))];
   }
 
   /** How long people play here: the last 100 sessions of the past month. */
@@ -456,6 +502,10 @@ export type QueueView = Omit<EntryOnPage, 'session'> & {
   position: number;
   /** null = nobody can say (no machine is running) */
   etaMinutes: number | null;
+  /** why they wait; null when not waiting. With game_busy, `position` counts the players waiting for this same game */
+  waitReason: WaitReason | null;
+  /** this plan never waits for a game: the page starts it by itself */
+  instant: boolean;
   sessionId: string | null;
   serverTime: string;
 };
