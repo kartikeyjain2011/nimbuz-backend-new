@@ -36,6 +36,15 @@ const SESSION_NUMBERS = [
   ['nimbus_play_cpu_temperature_celsius', 'cpu_temp', 'Processor temperature, where the machine can read it'],
 ] as const;
 
+/** Endings that are our doing: the PC, the lock on it, the picture or the game failed. Any other is the player's choice or their plan's limit. */
+export const OUR_FAULT = ['seat_broken', 'seat_silent', 'boot_failed', 'never_connected', 'rig_lost', 'game_not_started'] as const;
+/** `game_not_started` for these is the player's doing: nobody signed in, the account doesn't own it, or they closed it */
+const PLAYERS_DOING = ['no_sign_in', 'not_owned', 'second_closed', 'store_closed', 'signed_out', 'other_game'];
+const PERIODS = ['hour', 'today', 'week'] as const;
+const SIZES = ['standard', 'performance'] as const;
+const PC_STATES = ['free', 'held', 'in_use', 'releasing', 'offline'] as const;
+const MIDNIGHT = `date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'`;
+
 /**
  * What is being played and waited for right now, one set of series per session. Read from the database when /metrics is
  * scraped, so every API process answers the same: use max by (session_id) in Grafana, not sum. Past sessions are in
@@ -49,6 +58,11 @@ export class PlaySessionMetrics {
   private readonly numbers: Gauge[];
   private readonly waiting: Gauge;
   private readonly today: Gauge;
+  private readonly over: Gauge;
+  private readonly start: Gauge;
+  private readonly started: Gauge;
+  private readonly pcs: Gauge;
+  private readonly readAt: Gauge;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -59,6 +73,11 @@ export class PlaySessionMetrics {
     this.numbers = SESSION_NUMBERS.map(([name, , help]) => new Gauge({ name, help, labelNames: SESSION, registers }));
     this.waiting = new Gauge({ name: 'nimbus_queue_wait_seconds', help: 'Players in line now: how long they have been waiting, or had waited when their turn came', labelNames: ['queue_id', 'region', 'plan', 'game', 'status'], registers });
     this.today = new Gauge({ name: 'nimbus_events_today', help: 'Entries in the activity log since midnight in India, by type (exact; nimbus_events_total is for rates)', labelNames: ['type'], registers });
+    this.over = new Gauge({ name: 'nimbus_sessions_over', help: "Sessions that ended in the last hour, today (since midnight in India) and in the last 7 days, by reason. fault=ours: the PC, the lock on it, the picture or the game failed. why: what the start of the game said", labelNames: ['reason', 'why', 'fault', 'period'], registers });
+    this.start = new Gauge({ name: 'nimbus_play_start_seconds', help: 'Last 24 hours. step=picture: from the start of a session to the first picture; step=game: from there until the game runs, with the sign-in to the store in it. share=half: half of the players waited less, share=most: 9 of 10', labelNames: ['step', 'share'], registers });
+    this.started = new Gauge({ name: 'nimbus_play_start_sessions', help: 'Last 24 hours: sessions that were started, that got a picture, and whose game ran', labelNames: ['step'], registers });
+    this.pcs = new Gauge({ name: 'nimbus_pcs', help: 'PCs by size and state, the way the queue sees them: only free ones are given to a player', labelNames: ['size', 'state'], registers });
+    this.readAt = new Gauge({ name: 'nimbus_numbers_read_timestamp_seconds', help: 'When the numbers of the sessions, the queue and the PCs were last read from the database (unix time). They stay as they were when it does not answer', registers });
   }
 
   /** Refresh before a scrape. A slow database must not hold /metrics up for longer than 2 s: the last numbers are sent then. */
@@ -70,7 +89,7 @@ export class PlaySessionMetrics {
   }
 
   private async load() {
-    const [sessions, waiting, today] = await Promise.all([
+    const [sessions, waiting, today, over, [start], pcs] = await Promise.all([
       this.prisma.$queryRawUnsafe<Row[]>(`
         SELECT s."id" AS session_id, s."gameSlug" AS game, s."regionId" AS region, COALESCE(s."vmName", '') AS vm,
           g."title", s."plan"::text, s."status"::text, COALESCE(s."launcher", g."launcher", '') AS launcher, COALESCE(s."endReason", '') AS end_reason,
@@ -94,11 +113,20 @@ export class PlaySessionMetrics {
       this.prisma.$queryRaw<Row[]>`
         SELECT "id" AS queue_id, "regionId" AS region, "plan"::text, "gameSlug" AS game, "status"::text, extract(epoch FROM COALESCE("readyAt", now()) - "createdAt")::float8 AS seconds
         FROM "QueueEntry" WHERE "status" IN ('waiting', 'ready') ORDER BY "createdAt" LIMIT 500`,
-      this.prisma.$queryRaw<{ type: string; n: number }[]>`
-        SELECT "type", count(*)::int AS n FROM "PlayEvent" WHERE "at" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' GROUP BY "type"`,
+      this.prisma.$queryRawUnsafe<{ type: string; n: number }[]>(`SELECT "type", count(*)::int AS n FROM "PlayEvent" WHERE "at" >= ${MIDNIGHT} GROUP BY "type"`),
+      this.prisma.$queryRawUnsafe<{ reason: string; why: string; hour: number; today: number; week: number }[]>(`
+        SELECT COALESCE(s."endReason", '') AS reason, CASE WHEN s."endReason" = 'game_not_started' THEN COALESCE(l."reason", '') ELSE '' END AS why,
+          (count(*) FILTER (WHERE s."endedAt" > now() - interval '1 hour'))::int AS hour, (count(*) FILTER (WHERE s."endedAt" >= ${MIDNIGHT}))::int AS today, count(*)::int AS week
+        FROM "PlaySession" s LEFT JOIN "GameLaunch" l ON l."sessionId" = s."id" WHERE s."endedAt" > now() - interval '7 days' GROUP BY 1, 2`),
+      this.prisma.$queryRaw<Record<string, number | null>[]>`
+        SELECT count(*)::int AS sessions, count(picture)::int AS pictures, count(game)::int AS games,
+          percentile_cont(0.5) WITHIN GROUP (ORDER BY picture)::float8 AS picture_half, percentile_cont(0.9) WITHIN GROUP (ORDER BY picture)::float8 AS picture_most,
+          percentile_cont(0.5) WITHIN GROUP (ORDER BY game)::float8 AS game_half, percentile_cont(0.9) WITHIN GROUP (ORDER BY game)::float8 AS game_most
+        FROM (SELECT extract(epoch FROM "connectedAt" - "startedAt") AS picture, extract(epoch FROM "runningAt" - "connectedAt") AS game FROM "PlaySession" WHERE "startedAt" > now() - interval '24 hours') x`,
+      this.prisma.$queryRaw<{ size: string; state: string; n: number }[]>`SELECT "tier"::text AS size, "status"::text AS state, count(*)::int AS n FROM "Rig" WHERE "provider" <> 'simulated' GROUP BY 1, 2`,
     ]);
 
-    for (const g of [this.info, this.waiting, this.today, ...this.numbers]) g.reset();
+    for (const g of [this.info, this.waiting, this.today, this.over, this.start, this.started, this.pcs, ...this.numbers]) g.reset();
     const labels = (row: Row, names: readonly string[]) => Object.fromEntries(names.map((n) => [n, String(row[n] ?? '')])) as Labels;
     for (const s of sessions) {
       this.info.set(labels(s, [...SESSION, 'title', 'plan', 'status', 'launcher', 'resolution', 'codec', 'end_reason']), 1);
@@ -106,5 +134,16 @@ export class PlaySessionMetrics {
     }
     for (const q of waiting) this.waiting.set(labels(q, ['queue_id', 'region', 'plan', 'game', 'status']), Number(q.seconds));
     for (const t of today) this.today.set({ type: t.type }, t.n);
+    // what has to stay at zero is there as a zero: an alert on it can tell "none" from "no numbers"
+    for (const reason of OUR_FAULT) for (const period of PERIODS) this.over.set({ reason, why: '', fault: 'ours', period }, 0);
+    for (const o of over) {
+      const ours = (OUR_FAULT as readonly string[]).includes(o.reason) && !PLAYERS_DOING.includes(o.why);
+      for (const period of PERIODS) this.over.set({ reason: o.reason, why: o.why, fault: ours ? 'ours' : 'none', period }, o[period]);
+    }
+    for (const step of ['picture', 'game']) for (const share of ['half', 'most']) if (start[`${step}_${share}`] !== null) this.start.set({ step, share }, Number(start[`${step}_${share}`]));
+    for (const [step, n] of [['started', start.sessions], ['picture', start.pictures], ['game', start.games]] as const) this.started.set({ step }, Number(n));
+    for (const size of SIZES) for (const state of PC_STATES) this.pcs.set({ size, state }, 0);
+    for (const p of pcs) this.pcs.set({ size: p.size, state: p.state }, p.n);
+    this.readAt.set(Date.now() / 1000);
   }
 }

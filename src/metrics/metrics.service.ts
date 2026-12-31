@@ -1,23 +1,21 @@
 import { timingSafeEqual } from 'node:crypto';
 import {
-  CallHandler,
   Controller,
-  ExecutionContext,
   Get,
   Global,
   Headers,
   Injectable,
+  type MiddlewareConsumer,
   Module,
-  NestInterceptor,
+  type NestMiddleware,
+  type NestModule,
   NotFoundException,
   Res,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { APP_INTERCEPTOR } from '@nestjs/core';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from 'prom-client';
-import { finalize } from 'rxjs';
 import { Public } from '../auth/auth';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlaySessionMetrics } from './play-session.metrics';
@@ -29,6 +27,7 @@ export class MetricsService {
 
   readonly httpRequests = new Counter({ name: 'nimbus_http_requests_total', help: 'HTTP requests', labelNames: ['method', 'route', 'status'], registers: [this.registry] });
   readonly httpDuration = new Histogram({ name: 'nimbus_http_request_duration_seconds', help: 'HTTP request latency', labelNames: ['method', 'route'], buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10], registers: [this.registry] });
+  readonly httpPlayer = new Histogram({ name: 'nimbus_http_player_seconds', help: "What a player's browser waits for: every answer to the website, all routes together. Without the PCs' own questions, health checks and pages that stay open", buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10], registers: [this.registry] });
 
   readonly mailQueued = new Counter({ name: 'nimbus_mail_queued_total', help: 'Emails added to the outbox', registers: [this.registry] });
   readonly mailSent = new Counter({ name: 'nimbus_mail_sent_total', help: 'Emails accepted by OCI', labelNames: ['transport'], registers: [this.registry] });
@@ -59,21 +58,28 @@ export class MetricsService {
   }
 }
 
+const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+/** Counts every answer with the status it really had: also what a guard refused, and errors, which get their status last. */
 @Injectable()
-class HttpMetricsInterceptor implements NestInterceptor {
+export class HttpMetrics implements NestMiddleware {
   constructor(private readonly metrics: MetricsService) {}
-  intercept(ctx: ExecutionContext, next: CallHandler) {
-    const req = ctx.switchToHttp().getRequest<Request>();
-    const res = ctx.switchToHttp().getResponse<Response>();
-    // route pattern (/v1/sessions/:id), not the raw URL, to keep label cardinality low
-    const route = (req.route as { path?: string } | undefined)?.path ?? 'unmatched';
-    const stop = this.metrics.httpDuration.startTimer({ method: req.method, route });
-    return next.handle().pipe(
-      finalize(() => {
-        stop();
-        this.metrics.httpRequests.inc({ method: req.method, route, status: String(res.statusCode) });
-      }),
-    );
+  use(req: Request, res: Response, next: NextFunction) {
+    const began = performance.now();
+    // 'close' comes after the answer, and also when the other side hung up before it was complete
+    res.once('close', () => {
+      // route pattern (/v1/sessions/:id), not the raw URL, to keep label cardinality low
+      const path = (req.route as { path?: string } | undefined)?.path;
+      const route = path && !path.includes('*') ? path : 'unmatched';
+      const method = METHODS.has(req.method) ? req.method : 'other';
+      this.metrics.httpRequests.inc({ method, route, status: res.writableFinished ? String(res.statusCode) : 'hung_up' });
+      // pages that stay open (server-sent events) say nothing about speed
+      if (!res.writableFinished || req.headers.accept?.includes('text/event-stream')) return;
+      const seconds = (performance.now() - began) / 1000;
+      this.metrics.httpDuration.observe({ method, route }, seconds);
+      if (route.startsWith('/v1/') && !route.startsWith('/v1/infra/')) this.metrics.httpPlayer.observe(seconds);
+    });
+    next();
   }
 }
 
@@ -108,8 +114,11 @@ class MetricsController {
   providers: [
     MetricsService,
     { provide: PlaySessionMetrics, useFactory: (prisma: PrismaService, metrics: MetricsService) => new PlaySessionMetrics(prisma, metrics.registry), inject: [PrismaService, MetricsService] },
-    { provide: APP_INTERCEPTOR, useClass: HttpMetricsInterceptor },
   ],
   exports: [MetricsService],
 })
-export class MetricsModule {}
+export class MetricsModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(HttpMetrics).forRoutes('{*path}');
+  }
+}
