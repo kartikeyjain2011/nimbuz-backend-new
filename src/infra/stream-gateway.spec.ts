@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { requestForPc, StreamGatewayService, wantedPc } from './stream-gateway.service';
+import { lastWords, requestForPc, StreamGatewayService, wantedPc } from './stream-gateway.service';
 
 const PASS = { sid: 's', uid: 'u', vm: 'pc-1' };
 
@@ -24,7 +24,7 @@ describe('the door to the PCs', () => {
   const listen = (s: Server, port = 0, host = '127.0.0.1') => new Promise<number>((ok, no) => (servers.push(s), s.once('error', no), s.listen(port, host, () => ok((s.address() as AddressInfo).port))));
 
   /** The gateway in front of a PC (127.0.0.1:8443) that greets and sends everything back. */
-  async function door(o: { good?: boolean; rig?: object | null; pc?: boolean } = {}) {
+  async function door(o: { good?: boolean; rig?: object | null; pc?: boolean; ended?: () => string | null } = {}) {
     let asked = '';
     if (o.pc !== false) {
       const pc = createServer();
@@ -43,7 +43,7 @@ describe('the door to the PCs', () => {
     }
     const api = createServer((_q, r) => r.end('api'));
     const rig = o.rig === undefined ? { publicIp: '127.0.0.1', sessionId: 's', provider: 'managed' } : o.rig;
-    const gateway = new StreamGatewayService({ httpAdapter: { getHttpServer: () => api } } as never, { check: async () => (o.good === false ? null : PASS) } as never, { rig: { findUnique: async () => rig } } as never, { get: () => 'https://play.test' } as never);
+    const gateway = new StreamGatewayService({ httpAdapter: { getHttpServer: () => api } } as never, { check: async () => (o.good === false ? null : PASS) } as never, { rig: { findUnique: async () => rig }, playSession: { findMany: async () => (o.ended?.() ? [{ id: 's', endReason: o.ended() }] : []) } } as never, { get: () => 'https://play.test' } as never);
     gateway.onApplicationBootstrap();
     return { port: await listen(api), gateway, asked: () => asked };
   }
@@ -73,6 +73,22 @@ describe('the door to the PCs', () => {
   it('never opens a PC that belongs to another session, or that is not ours to open', async () => {
     for (const rig of [null, { publicIp: '127.0.0.1', sessionId: 'other', provider: 'managed' }, { publicIp: null, sessionId: 's', provider: 'managed' }, { publicIp: '127.0.0.1', sessionId: 's', provider: 'fixed' }])
       expect(await talk((await door({ rig, pc: false })).port)).toEqual([]);
+  });
+
+  it('tells the page at once that its session is over, and closes', async () => {
+    let ended: string | null = null, at = 0;
+    const d = await door({ ended: () => ended });
+    const heard = await new Promise<{ messages: string[]; code: number; ms: number }>((ok) => {
+      const messages: string[] = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${d.port}/v1/stream/pc-1?token=t`, { headers: { origin: 'https://play.test' } } as never);
+      ws.onmessage = (e) => (messages.push(String(e.data)), messages.length === 1 && ((ended = 'game_closed'), (at = Date.now())));
+      ws.onclose = (e) => ok({ messages, code: e.code, ms: Date.now() - at });
+    });
+    d.gateway.beforeApplicationShutdown();
+    expect(heard.messages).toEqual(['hello', '{"type":"session-ended","reason":"game_closed"}']);
+    expect(heard.code).toBe(1000);
+    expect(heard.ms).toBeLessThan(1500);
+    expect(() => lastWords({ x: 'y'.repeat(200) })).toThrow(/short/);
   });
 
   it('says so when the PC does not answer, and closes when the API stops', async () => {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { LaunchService } from '../infra/launch.service';
 import { RigsService } from '../infra/rigs.service';
 import { pgCode } from '../prisma/sql';
 import { PrismaService } from '../prisma/prisma.service';
@@ -35,7 +36,9 @@ export class PlayWorker implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly events: ActivityLog,
     private readonly stats: StatsService,
     private readonly trial: TrialService,
+    launches: LaunchService,
   ) {
+    launches.closed = () => void this.sessions.endDue().catch((e) => this.log.error(`ending a closed session: ${(e as Error).message}`));
     events.on({ name: 'playtime', types: ['session.ended'], run: (e) => this.playtime(e) });
     events.on({ name: 'monthly-hours', types: ['session.playing', 'session.ended'], run: (e) => this.monthlyHours(e) });
     events.on({ name: 'quality', types: ['session.ended'], run: (e) => this.quality(e) });

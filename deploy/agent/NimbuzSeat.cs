@@ -167,9 +167,10 @@ class Screen : Form
         // the launcher is still there but shows nothing: the player closed its window (it only went to a tray icon that doesn't
         // exist here). The store is the session, so it ends with it. A store that is changing windows by itself gets longer
         if (!shown || Now.Launcher == "" || GameRuns() || !Running(Now.Launcher)) { empty = 0; return; }
-        // while a game is being started, only the X itself counts: that can take a while without any window
+        // while a game is being started, only the X itself counts: that can take a while without any window. Looked at twice a
+        // second: on the X it is over after one second at the sign-in, after three while a game is being started
         bool signing = Now.Text.StartsWith("Sign in");
-        if (++empty < (corner ? (signing ? 6 : 24) : signing ? 44 : int.MaxValue)) return;
+        if (++empty < (corner ? (signing ? 2 : 6) : signing ? 24 : int.MaxValue)) return;
         empty = 0; shown = corner = false;
         foreach (var p in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(Now.Launcher))) try { p.Kill(); } catch (Exception e) { Log.Line("launcher: " + e.Message); }
         Log.Line("the player closed the launcher");

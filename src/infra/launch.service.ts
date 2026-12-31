@@ -102,6 +102,15 @@ export class LaunchService {
 
   /** One exchange with a machine: its facts in, its next order out. */
   async sync(vm: string, facts: LaunchFacts | null, clean: RigClean | null = null): Promise<{ order: RigOrder | null; watch: string | null }> {
+    const answer = await this.exchange(vm, facts, clean);
+    // the store or the game was closed: the session ends now, not when somebody looks the next time
+    if (answer.closed) this.closed();
+    return { order: answer.order, watch: answer.watch };
+  }
+  /** Called when a launch was closed. The sessions listen (PlayWorkerService). */
+  closed: () => void = () => {};
+
+  private exchange(vm: string, facts: LaunchFacts | null, clean: RigClean | null): Promise<{ order: RigOrder | null; watch: string | null; closed?: boolean }> {
     return retrying(() =>
       this.prisma.$transaction(async (tx) => {
         // the database's clock, and only once it's our turn: API servers may be a little apart
@@ -163,7 +172,7 @@ export class LaunchService {
     return order(l);
   }
 
-  private async learn(tx: Tx, l: Row, said: LaunchFacts, now: Date): Promise<{ order: RigOrder | null; watch: string | null }> {
+  private async learn(tx: Tx, l: Row, said: LaunchFacts, now: Date): Promise<{ order: RigOrder | null; watch: string | null; closed?: boolean }> {
     // the machine looks into the game's folder; that what it found really lies there is checked here once more
     const own = isInside(said.program, l.install.path);
     const stranger = own ? null : (said.program ?? said.other ?? null);
@@ -217,7 +226,7 @@ export class LaunchService {
       const ran = { program: program ?? null, expected: l.install.program, ...(step.reason === 'other_game' && { ranInstead: f.other!, ranInsteadTitle: other!.title }) };
       await this.events.add(tx, [this.event(type, l, { attempt: l.attempt, seconds: seconds(l.openedAt, now), ...ran }, step.reason)]);
     }
-    return { order: null, watch: l.id };
+    return { order: null, watch: l.id, closed: step.state === 'closed' };
   }
 
   /** What the store's launcher said about the signed-in account. Next time the website knows before a machine is started. */

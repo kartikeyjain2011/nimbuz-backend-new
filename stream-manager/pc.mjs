@@ -33,6 +33,8 @@ export class Pc {
   #facts = null;
   #clean = null;
   #idle = false;
+  /** the game was running when we last looked */
+  #runs = false;
   #silentSince = null;
   #repairedAt = -Infinity;
   #nextScan;
@@ -58,8 +60,8 @@ export class Pc {
   }
 
   #ps = (script) => onPc(this.kube, this.name, this.#pod.name, script);
-  async #helper(action, order) {
-    const text = await this.#ps(`& '${LIBRARY}nimbuz-library.ps1' -Action ${action} -Vm '${this.name}'${order ? ` -Order '${Buffer.from(JSON.stringify(order)).toString('base64')}'` : ''}`);
+  async #helper(action, order, more = '') {
+    const text = await this.#ps(`& '${LIBRARY}nimbuz-library.ps1' -Action ${action} -Vm '${this.name}'${order ? ` -Order '${Buffer.from(JSON.stringify(order)).toString('base64')}'` : ''}${more}`);
     return JSON.parse(text.split('\n').pop());
   }
 
@@ -81,7 +83,7 @@ export class Pc {
         await this.#installEngine().catch((e) => this.log(`the stream engine stays as it is: ${e.message}`));
         const r = await this.#helper('Ready', await this.api('rigs/setup', { vm: this.name, ...(pod.ip && { ip: pod.ip }) }));
         // one game that isn't there is no reason to keep a PC from everyone. Anything else is
-        const bad = r.problems.filter((p) => !/^(Epic|Ubisoft|EA): /.test(p));
+        const bad = r.problems.filter((p) => !/^(Epic|Ubisoft|EA|seat): /.test(p));
         if (!r.ready && (!r.address || bad.length)) throw new Error(`not ready: ${(bad.length ? bad : r.problems).join('; ')}`);
         await this.kube.annotatePod(pod.name, { [NOTE]: this.release });
         this.log(`ready (Epic ${r.epic}, Ubisoft ${r.ubisoft}, EA ${r.ea} games)${r.problems.length ? `, ${r.problems.join('; ')}` : ''}`);
@@ -156,6 +158,7 @@ export class Pc {
     const { order, watch } = said;
     this.#facts = this.#clean = null;
     this.#idle = !order && !watch;
+    if (!watch) this.#runs = false;
     if (order?.do === 'clean') {
       this.log('session over: starting as new for the next player');
       await this.startAsNew(signal);
@@ -173,9 +176,12 @@ export class Pc {
     }
     if (watch) {
       this.state = 'playing';
-      this.#facts = await this.#helper('State');
-      // often enough to end the session within 20 s of the game, and to stop another one before it gets going
-      return this.#facts?.program ? 1500 : 400;
+      // while the game runs the PC answers at the moment it ends, at the latest after two seconds; that also is often enough to
+      // stop another one before it gets going. Without a game it is asked again right away
+      this.#facts = await this.#helper('State', null, this.#runs ? ' -Wait 2' : '');
+      const ended = this.#runs && !this.#facts?.program;
+      this.#runs = !!this.#facts?.program;
+      return this.#runs || ended ? 0 : 300;
     }
     this.state = 'free';
     if (this.wants === 'fresh' || this.wants === 'fresh-scan') {

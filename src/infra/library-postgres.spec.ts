@@ -446,7 +446,7 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('game library on Postgre
       await says(id, { program: 'EpicGames\\HITMAN\\Retail\\HITMAN.exe', aliveSeconds: 30, byLauncher: true });
       expect(await row()).toMatchObject({ state: 'running', closedAt: null });
       expect((await row()).ownedAt).not.toBeNull();
-      await says(id, { ranSeconds: 300, goneSeconds: 5 });
+      await says(id, { ranSeconds: 300, goneSeconds: 1 });
       expect(await state()).toBe('running');
       await says(id, { ranSeconds: 300, goneSeconds: 9 });
       expect(await row()).toMatchObject({ state: 'closed' });
@@ -487,9 +487,13 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('game library on Postgre
       it('ends when the player closes the store before the game runs', async () => {
         const id = await open();
         await says(id, { signedIn: false });
-        await says(id, { launcherUp: false, signedIn: null, launcherGone: 2 });
+        await says(id, { launcherUp: false, signedIn: null, launcherGone: 0 });
         expect((await launches.view(session))!.state).not.toBe('closed'); // it may only be restarting itself
-        await says(id, { launcherUp: false, signedIn: null, launcherGone: 6 });
+        let told = 0;
+        launches.closed = () => void told++;
+        await says(id, { launcherUp: false, signedIn: null, launcherGone: 1 });
+        launches.closed = () => {};
+        expect(told).toBe(1); // nobody has to look for it
         expect(await launches.view(session)).toMatchObject({ state: 'closed', message: 'Epic Games was closed, so this session is ending.' });
         await sessions.endDue();
         expect(await row()).toMatchObject({ status: 'ended', endReason: 'store_closed', runningAt: null });

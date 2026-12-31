@@ -33,7 +33,9 @@ param(
   [string]$Secret = '',
   [string]$Vm = $env:COMPUTERNAME,
   [string]$Serial = 'NIMBUSGAME',
-  [switch]$Once
+  [switch]$Once,
+  # State: while the game runs, answer when it ends, or after this many seconds
+  [int]$Wait = 0
 )
 
 Set-StrictMode -Version 2
@@ -929,6 +931,22 @@ function Stop-Others($State, $Programs, $SignedIn) {
   }
 }
 
+# While the game runs there is nothing to say. Waits for its end instead of being asked again and again, so that the end is known
+# at once. When that was is written down here: the last look may be seconds old
+function Wait-End([int]$Seconds) {
+  $s = Read-State
+  if (-not $s -or -not (Get-Prop $s 'folder') -or -not (Get-Prop $s 'lastSeenAt')) { return }
+  $game = Select-Game (Get-Programs) $s.folder | Sort-Object CreationDate | Select-Object -First 1
+  if (-not $game) { return }
+  for ($i = 0; $i -lt $Seconds * 8; $i++) {
+    if (-not (Get-Process -Id $game.ProcessId -ErrorAction SilentlyContinue)) {
+      $s.lastSeenAt = [DateTime]::UtcNow.ToString('o'); Write-State $s
+      return
+    }
+    Start-Sleep -Milliseconds 125
+  }
+}
+
 function Get-Facts {
   $s = Read-State
   if (-not $s) { return $null }
@@ -1758,6 +1776,27 @@ function Set-StreamSettings($Values) {
   if ($after -ceq $before) { return $false }
   [IO.File]::WriteAllText($file, $after, (New-Object Text.UTF8Encoding($false))); return $true
 }
+# A newer black screen than the one in the shared Windows: made on this PC and put in its place. Only between players
+function Update-Seat($Player) {
+  $source = Join-Path (Split-Path $PSCommandPath) 'NimbuzSeat.cs'; $mark = Join-Path $SeatDir 'source.txt'
+  if (-not $Player -or -not (Test-SeatOn $Player) -or -not (Test-Path -LiteralPath $SeatExe) -or -not (Test-Path -LiteralPath $source)) { return }
+  $want = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+  if ((Test-Path -LiteralPath $mark) -and (Read-Text $mark).Trim() -eq $want) { return }
+  $new = "$SeatExe.new"
+  $said = & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$new" $source
+  if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $new)) { throw "NimbuzSeat.cs: $($said | Select-Object -First 3)" }
+  Remove-Item -LiteralPath "$SeatExe.old" -Force -ErrorAction SilentlyContinue; Move-Item -LiteralPath $SeatExe -Destination "$SeatExe.old" -Force
+  Move-Item -LiteralPath $new -Destination $SeatExe -Force
+  Get-Process -Name NimbuzSeat -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-AsPlayer $Player $SeatExe $null
+  for ($i = 0; $i -lt 20 -and -not (Get-Process -Name NimbuzSeat -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+  if (-not (Get-Process -Name NimbuzSeat -ErrorAction SilentlyContinue)) {
+    # never without one: the old one takes over again, and the PC can be used as before
+    Move-Item -LiteralPath $SeatExe -Destination "$SeatExe.bad" -Force; Move-Item -LiteralPath "$SeatExe.old" -Destination $SeatExe -Force; Start-AsPlayer $Player $SeatExe $null
+    throw 'the new black screen did not start, the old one is back'
+  }
+  [IO.File]::WriteAllText($mark, $want); Write-Note 'the black screen was renewed'
+}
 function Invoke-Ready($O) {
   $answer = [ordered]@{ ready = $false; address = $false; epic = 0; ubisoft = 0; ea = 0; problems = @() }
   $s = Read-State
@@ -1777,6 +1816,7 @@ function Invoke-Ready($O) {
     for ($i = 0; $i -lt 40 -and -not $answer.address; $i++) { $answer.address = [bool]@(Get-NetTCPConnection -State Listen -LocalPort 8443 -ErrorAction SilentlyContinue).Count; if (-not $answer.address) { Start-Sleep -Milliseconds 500 } }
     if (-not $answer.address) { $answer.problems += 'the picture program does not answer' }
   } else { $answer.problems += 'no address was given' }
+  try { Update-Seat (Get-Player) } catch { $answer.problems += "seat: $($_.Exception.Message)" }
   $library = Get-Library
   try { $e = Set-EpicRecords $library @(Get-Prop $O 'epic' | Where-Object { $_ }); $answer.epic = $e.games; $answer.problems += @($e.problems) } catch { $answer.problems += "Epic: $($_.Exception.Message)" }
   foreach ($g in @(Get-Prop $O 'ubisoft' | Where-Object { $_ -and [string]$_.productId -match '^\d+$' })) {
@@ -1848,7 +1888,7 @@ try {
   switch ($Action) {
     'Scan' { Write-Json (Invoke-Scan) }
     'Open' { Write-Json (Invoke-Open (Read-Order)) }
-    'State' { Write-Json (Get-Facts) }
+    'State' { if ($Wait -gt 0) { Wait-End ([Math]::Min($Wait, 10)) }; Write-Json (Get-Facts) }
     'Close' { Write-Json (Invoke-Close (Read-Order)) }
     'Clean' { Write-Json (Invoke-Clean (Read-Order)) }
     'SignIns' { Write-Json ([ordered]@{ found = @(Get-SignIns (Get-SignInRoots (Get-Player))) }) }

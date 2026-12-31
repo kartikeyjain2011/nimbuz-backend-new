@@ -67,17 +67,19 @@ const STARTED_S = 8;
 /** Gone after less than this = it never really started. The first start of a game after the machine came up can do that
  *  (seen: 15 s). Longer than this, someone may well have quit it, and wouldn't want it back. */
 const AT_ONCE_S = 20;
-/** Gone this long = closed, and the session ends: together with looking and ending that stays under 20 s. A game that
- *  opens itself again to apply a setting has to be back by then. */
-const RESTART_S = 8;
+/** Gone this long = closed, and the session ends. The machine reports the exit by itself, so the player sees the end about
+ *  this long after it. A game that opens itself again to apply a setting starts its new program before the old one is gone or
+ *  right after; one that goes through a second launcher for it (`needs`) takes longer. */
+const RESTART_S = 2;
+const RESTART_THROUGH_LAUNCHER_S = 6;
 /** Rockstar's, EA's and Ubisoft's launchers start the game a second time, in their own time. */
 const HANDOVER_S = 90;
 const LAUNCHER_S = 60;
 const SIGN_IN_S = 300;
 const START_S = 240;
 /** The player closed the store or signed out before the game ran. A store that updates itself is back sooner. */
-const STORE_GONE_S = 3;
-const SIGNED_OUT_S = 3;
+const STORE_GONE_S = 1;
+const SIGNED_OUT_S = 1;
 /** The second store may open itself anew after an update of its own. */
 const SECOND_S = 8;
 /** Longer than this at the installers, and the store waits for something that never comes. Seen on 25 December 2026: one that
@@ -97,7 +99,8 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
   // once the store has started the game, the game is the session: closing the store or signing out of it changes nothing until
   // the game is closed too. One that opens itself again to apply a setting gets the time for that
   const playing = !!f.program && f.byLauncher !== false;
-  const reopening = typeof f.ranSeconds === 'number' && (f.goneSeconds ?? 0) < RESTART_S;
+  const restart = l.needs ? RESTART_THROUGH_LAUNCHER_S : RESTART_S;
+  const reopening = typeof f.ranSeconds === 'number' && (f.goneSeconds ?? 0) < restart;
   if (!playing && !reopening) {
     if ((f.launcherGone ?? 0) >= STORE_GONE_S) return { state: 'closed', reason: 'store_closed' };
     if ((f.signedOut ?? 0) >= SIGNED_OUT_S) return { state: 'closed', reason: 'signed_out' };
@@ -112,7 +115,7 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
   if (f.other) return { state: 'failed', reason: 'other_game' };
 
   if (typeof f.ranSeconds === 'number') {
-    const wait = l.needs && l.state !== 'running' && f.ranSeconds < AT_ONCE_S ? HANDOVER_S : RESTART_S;
+    const wait = l.needs && l.state !== 'running' && f.ranSeconds < AT_ONCE_S ? HANDOVER_S : restart;
     if ((f.goneSeconds ?? 0) < wait) return { state: l.state === 'running' ? 'running' : 'starting' };
     // nobody is watching: don't open a game for an empty chair. They can open it again when they're back
     if (f.ranSeconds >= AT_ONCE_S || !l.there) return { state: 'closed' };

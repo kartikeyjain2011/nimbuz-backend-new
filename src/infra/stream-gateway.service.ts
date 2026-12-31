@@ -9,6 +9,8 @@ import { StreamPassService } from './stream-pass.service';
 
 const PORT = 8443;
 const CONNECT_MS = 6_000;
+/** How often the sessions of the players connected here are looked at. */
+const LOOK_MS = 500;
 const ROUTE = /^\/v1\/stream\/([a-z0-9][a-z0-9.-]{0,199})$/;
 /** What the PC needs of the browser's request. Nothing else is passed on. */
 const PASS_ON = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol', 'origin', 'user-agent'];
@@ -26,6 +28,13 @@ export function wantedPc(url: string | undefined): { vm: string; token: string }
   return vm && token && token.length < 4096 ? { vm, token } : null;
 }
 
+/** A websocket message from us to the browser: one short, unmasked text frame, and then the goodbye. */
+export function lastWords(message: object) {
+  const text = Buffer.from(JSON.stringify(message));
+  if (text.length > 125) throw new Error('too long for a short frame');
+  return Buffer.concat([Buffer.from([0x81, text.length]), text, Buffer.from([0x88, 2, 0x03, 0xe8])]);
+}
+
 /** The same request, for the PC. */
 export function requestForPc(req: Pick<IncomingMessage, 'headers'>, ip: string, token: string) {
   const own = PASS_ON.flatMap((h) => (typeof req.headers[h] === 'string' && !/[\r\n]/.test(req.headers[h] as string) ? [`${h}: ${req.headers[h] as string}`] : []));
@@ -41,8 +50,10 @@ export function requestForPc(req: Pick<IncomingMessage, 'headers'>, ip: string, 
 @Injectable()
 export class StreamGatewayService implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private readonly log = new Logger(StreamGatewayService.name);
-  private readonly open = new Set<Duplex>();
+  /** who is connected: the player's side, their session, and how to end it */
+  private readonly open = new Map<Duplex, { sessionId: string; end: (reason: string) => void }>();
   private readonly origins: string[];
+  private timer?: NodeJS.Timeout;
 
   constructor(
     private readonly http: HttpAdapterHost,
@@ -55,11 +66,25 @@ export class StreamGatewayService implements OnApplicationBootstrap, BeforeAppli
 
   onApplicationBootstrap() {
     (this.http.httpAdapter?.getHttpServer() as Server | undefined)?.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => void this.enter(req, socket, head));
+    // the page is told that its session is over at the moment it is, not when it asks the next time. Any API process may have
+    // ended it, so the database is asked; only for the players who are connected here
+    const look = () => {
+      this.timer = setTimeout(() => void this.tellEnded().catch((e) => this.log.warn(`ended sessions: ${(e as Error).message}`)).finally(look), LOOK_MS);
+    };
+    look();
+  }
+
+  private async tellEnded() {
+    if (!this.open.size) return;
+    const ids = [...new Set([...this.open.values()].map((o) => o.sessionId))];
+    const over = new Map((await this.prisma.playSession.findMany({ where: { id: { in: ids }, status: { in: ['ended', 'failed'] } }, select: { id: true, endReason: true } })).map((s) => [s.id, s.endReason ?? 'ended']));
+    if (over.size) for (const o of [...this.open.values()]) if (over.has(o.sessionId)) o.end(over.get(o.sessionId)!);
   }
 
   /** The server only closes once these have ended. The player's page connects again by itself. */
   beforeApplicationShutdown() {
-    for (const s of this.open) s.destroy();
+    clearTimeout(this.timer);
+    for (const s of this.open.keys()) s.destroy();
   }
 
   private async enter(req: IncomingMessage, browser: Duplex, head: Buffer) {
@@ -75,14 +100,14 @@ export class StreamGatewayService implements OnApplicationBootstrap, BeforeAppli
       const rig = await this.prisma.rig.findUnique({ where: { name: want.vm }, select: { publicIp: true, sessionId: true, provider: true } });
       if (rig?.provider !== 'managed' || !rig.publicIp || rig.sessionId !== claims.sid) return refuse(404, 'Not Found');
       if (browser.destroyed) return;
-      this.join(browser, head, rig.publicIp, requestForPc(req, rig.publicIp, want.token), want.vm, refuse);
+      this.join(browser, head, rig.publicIp, requestForPc(req, rig.publicIp, want.token), want.vm, claims.sid, refuse);
     } catch (e) {
       this.log.error(`a player could not be let in: ${(e as Error).message}`);
       refuse(500, 'Internal Server Error');
     }
   }
 
-  private join(browser: Duplex, head: Buffer, ip: string, request: string, vm: string, refuse: (code: number, why: string) => void) {
+  private join(browser: Duplex, head: Buffer, ip: string, request: string, vm: string, sessionId: string, refuse: (code: number, why: string) => void) {
     const pc: Socket = connect({ host: ip, port: PORT, noDelay: true });
     let up = false;
     const timer = setTimeout(() => pc.destroy(new Error('no answer')), CONNECT_MS);
@@ -92,7 +117,15 @@ export class StreamGatewayService implements OnApplicationBootstrap, BeforeAppli
       pc.setKeepAlive(true, 30_000);
       pc.write(request);
       if (head.length) pc.write(head);
-      this.open.add(browser);
+      this.open.set(browser, {
+        sessionId,
+        end: (reason) => {
+          this.open.delete(browser);
+          pc.unpipe(browser);
+          browser.end(lastWords({ type: 'session-ended', reason: reason.slice(0, 40) }));
+          setTimeout(() => browser.destroy(), 1_000).unref();
+        },
+      });
       browser.pipe(pc);
       pc.pipe(browser);
     });

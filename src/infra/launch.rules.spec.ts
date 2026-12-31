@@ -19,7 +19,11 @@ describe('launching a game', () => {
   });
 
   it('gives a game time to restart itself', () => {
-    expect(nextStep(launch({ state: 'running' }), facts({ ranSeconds: 15, goneSeconds: 5 }))).toEqual({ state: 'running' });
+    expect(nextStep(launch({ state: 'running' }), facts({ ranSeconds: 15, goneSeconds: 1 }))).toEqual({ state: 'running' });
+    // a game behind a second launcher gets longer to come back
+    expect(nextStep(launch({ state: 'running', needs: 'rockstar' }), facts({ ranSeconds: 300, goneSeconds: 5 }))).toEqual({ state: 'running' });
+    expect(nextStep(launch({ state: 'running', needs: 'rockstar' }), facts({ ranSeconds: 300, goneSeconds: 6 }))).toEqual({ state: 'closed' });
+    expect(nextStep(launch({ state: 'running' }), facts({ ranSeconds: 300, goneSeconds: 2 }))).toEqual({ state: 'closed' });
     // PlayGTAV.exe ends while Rockstar's launcher is still on its way to the game
     expect(nextStep(launch({ state: 'starting', needs: 'rockstar' }), facts({ ranSeconds: 4, goneSeconds: 60 }))).toEqual({ state: 'starting' });
     expect(nextStep(launch({ state: 'starting', needs: 'rockstar' }), facts({ ranSeconds: 4, goneSeconds: 95 }))).toEqual({ state: 'opening', again: true });
@@ -89,7 +93,7 @@ describe('launching a game', () => {
     expect(nextStep(launch({ state: 'running' }), facts({ ...game, launcherUp: false, signedIn: null, launcherGone: 120 }))).toEqual({ state: 'running' });
     expect(nextStep(launch({ state: 'running' }), facts({ ...game, signedIn: false, signedOut: 30 }))).toEqual({ state: 'running' });
     // it opens itself again to apply a setting
-    expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 4 }))).toEqual({ state: 'running' });
+    expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 1 }))).toEqual({ state: 'running' });
     // and ends when the game is closed too
     expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 9 })).state).toBe('closed');
   });
