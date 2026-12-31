@@ -406,7 +406,7 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('game library on Postgre
       const seen = async () => (await launches.view(session))!;
       await says(id, { owned: true });
       await says(id, { asks: 'account', second: 'ea' });
-      expect(await seen()).toMatchObject({ state: 'starting', asks: true, verified: true, started: false });
+      expect(await seen()).toMatchObject({ state: 'starting', asks: true, signIn: true, verified: true, started: false });
       expect((await seen()).message).toContain('also needs your EA app account');
       await says(id, { second: 'ea', secondGone: 3 });
       expect((await seen()).state).toBe('starting'); // it may only be updating itself
@@ -416,7 +416,7 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('game library on Postgre
       await launches.retry('player', session);
       expect((await launches.sync(RIG, null)).order).toMatchObject({ do: 'open', attempt: 2 });
       await says(id, { attempt: 2, program: 'EpicGames\\HITMAN\\Retail\\HITMAN.exe', aliveSeconds: 1, byLauncher: true });
-      expect(await seen()).toMatchObject({ started: true, asks: false });
+      expect(await seen()).toMatchObject({ started: true, asks: false, signIn: false });
       await db.gameInstall.updateMany({ where: { launches: { some: { id } } }, data: { needs: [] } });
     });
 

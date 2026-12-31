@@ -266,6 +266,8 @@ export class LaunchService {
       message: launchMessage(l.state, l.reason, name, l.session.game.title, l.otherTitle, tellsSignIn(l.install.launcher), l.asks, !!l.verifiedAt, l.install.needs.map((n) => COMPANIONS[n]).find((n) => n && n !== name)),
       /** the store waits for an answer in its window */
       asks: l.state === 'starting' && (l.asks === 'agreement' || l.asks === 'question' || l.asks === 'account'),
+      /** what it waits for is a sign-in to a second store: only then the player has something to type */
+      signIn: l.state === 'starting' && l.asks === 'account',
       /** the game's own program is there: the store's part is over */
       started: !!l.program && (l.state === 'starting' || l.state === 'running'),
       /** false = this launcher doesn't say whether someone is signed in; the player has to look */
