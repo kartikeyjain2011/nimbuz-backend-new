@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, NotFoundException, Param, Post, Query, Req, Res, type RawBodyRequest } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, NotFoundException, Param, Post, Query, Req, Res, ServiceUnavailableException, type RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -72,7 +72,10 @@ const heldPlan = (userId: string, sub: { razorpaySubscriptionId: string; plan: P
 @ApiBearerAuth()
 @Controller('trial')
 export class TrialController {
-  constructor(private readonly trial: TrialService) {}
+  constructor(
+    private readonly trial: TrialService,
+    private readonly config: ConfigService,
+  ) {}
 
   /** The caller's trial pass (if any), price and whether it can start a session now. */
   @Get()
@@ -87,9 +90,11 @@ export class TrialController {
     return { price: trialPrice(), minutes: TRIAL.minutes, validDays: TRIAL.validDays };
   }
 
+  /** Pre-launch (WAITLIST_MODE=true) nobody can play yet, so no trial is sold: a pass runs out after TRIAL.validDays. */
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @Post('checkout')
   checkout(@CurrentUser() { userId }: AuthUser) {
+    if (this.config.get('WAITLIST_MODE') === 'true') throw new ServiceUnavailableException({ code: 'TRIAL_NOT_OPEN', message: "Trials aren't open yet. You haven't been charged." });
     return this.trial.checkout(userId);
   }
 }
