@@ -1,0 +1,20 @@
+# Picture, sound and input between a player's browser and their PC. PCs have no address on the internet: everything goes
+# through the media relay that is there already (STUNner, stunner-system/nimbus-media-relay-gw, UDP 3478). The API gives each
+# session a password of its own for it (src/infra/turn.ts, TURN_URLS and TURN_SECRET).
+#
+# This lets the relay reach the player PCs, and nothing else: only their pods, only the ports of the stream engine.
+apiVersion: v1
+kind: Service
+metadata: { name: nimbuz-pcs, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
+spec:
+  clusterIP: None
+  selector: { nimbuz.com/temp-disk: "true" }
+  ports: [{ name: media, protocol: UDP, port: 47998, targetPort: 47998 }]
+---
+apiVersion: stunner.l7mp.io/v1
+kind: UDPRoute
+metadata: { name: nimbuz-pcs, namespace: stunner-system, labels: { app.kubernetes.io/part-of: nimbuz } }
+spec:
+  parentRefs: [{ group: gateway.networking.k8s.io, kind: Gateway, name: nimbus-media-relay-gw }]
+  rules:
+    - backendRefs: [{ group: "", kind: Service, name: nimbuz-pcs, namespace: gaming, port: 47998, endPort: 48020 }]

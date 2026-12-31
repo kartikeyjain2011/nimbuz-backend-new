@@ -45,7 +45,7 @@ export class Kube {
   async podOf(vm) {
     const list = await this.request(`/api/v1/namespaces/${this.namespace}/pods?labelSelector=${encodeURIComponent(`vm.kubevirt.io/name=${vm}`)}`);
     const up = list.items.filter((p) => p.status.phase === 'Running' && !p.metadata.deletionTimestamp);
-    return up.length === 1 ? { name: up[0].metadata.name, uid: up[0].metadata.uid, node: up[0].spec.nodeName, notes: up[0].metadata.annotations ?? {} } : null;
+    return up.length === 1 ? { name: up[0].metadata.name, uid: up[0].metadata.uid, node: up[0].spec.nodeName, notes: up[0].metadata.annotations ?? {}, ip: up[0].status.podIP ?? null, startedAt: Date.parse(up[0].status.startTime ?? up[0].metadata.creationTimestamp) || 0 } : null;
   }
 
   annotatePod = (name, annotations) => this.request(`/api/v1/namespaces/${this.namespace}/pods/${name}`, { method: 'PATCH', type: 'application/merge-patch+json', body: { metadata: { annotations } } });

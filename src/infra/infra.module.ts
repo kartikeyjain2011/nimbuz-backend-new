@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, Param, Post, Req, type RawBodyRequest } from '@nestjs/common';
+import { Body, ConflictException, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, Param, Post, Req, type RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import { InventoryService } from './inventory.service';
 import { ConfigService } from '@nestjs/config';
@@ -6,17 +6,18 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { PlanId } from '@prisma/client';
-import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
-import { ActivityLog, type NewActivity } from '../activity/activity-log.service';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, ValidateNested } from 'class-validator';
+import { ActivityLog } from '../activity/activity-log.service';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
-import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../mail/mail.service';
 import { InventoryPullerService } from './inventory-puller.service';
 import { KubeService } from './kube.service';
 import type { LaunchFacts } from './launch.rules';
 import { LaunchService, type RigClean } from './launch.service';
-import { RigsService } from './rigs.service';
+import { RigsService, type ManagedPc } from './rigs.service';
 import { RigReportService, type RigReport } from './rig-report.service';
+import { StreamGatewayService } from './stream-gateway.service';
+import { StreamPassService } from './stream-pass.service';
 import { StreamTokenService } from './stream-token.service';
 import { ANN, LABEL, PUBLIC_IP_ANNOTATION, VmPoolService } from './vm-pool.service';
 
@@ -74,8 +75,24 @@ class LaunchFactsDto implements LaunchFacts {
   @IsOptional() @IsBoolean() cleaned?: boolean;
 }
 
-class RigNameDto {
+class RigSetupDto {
   @IsString() @MaxLength(200) vm!: string;
+  /** where the stream manager found it in the cluster */
+  @IsOptional() @IsIP(4) ip?: string;
+}
+
+class ManagedPcDto implements ManagedPc {
+  @IsString() @Matches(/^[a-z0-9][a-z0-9.-]*$/) @MaxLength(200) name!: string;
+  @IsIn(['standard', 'performance']) tier!: 'standard' | 'performance';
+  @IsBoolean() ready!: boolean;
+  @IsOptional() @IsIP(4) ip?: string;
+  @IsOptional() @IsString() @MaxLength(300) note?: string;
+}
+class ManagedPcsDto {
+  @IsArray() @ArrayMaxSize(5000) @ArrayUnique((p: ManagedPcDto) => p?.name) @ValidateNested({ each: true }) @Type(() => ManagedPcDto) pcs!: ManagedPcDto[];
+}
+class RigNamesDto {
+  @IsArray() @ArrayMaxSize(5000) @IsString({ each: true }) @MaxLength(200, { each: true }) vms!: string[];
 }
 
 class RigCleanDto implements RigClean {
@@ -125,7 +142,8 @@ export class InfraController {
     private readonly puller: InventoryPullerService,
     private readonly mail: MailService,
     private readonly events: ActivityLog,
-    private readonly prisma: PrismaService,
+    private readonly rigs: RigsService,
+    private readonly passes: StreamPassService,
     private readonly rigReports: RigReportService,
     private readonly launches: LaunchService,
   ) {}
@@ -251,19 +269,8 @@ export class InfraController {
   @Public()
   @Post('stream/verify')
   async verify(@Req() req: Request, @Body() dto: VerifyTokenDto) {
-    const { claims, reason } = this.tokens.inspect(dto.token);
-    const refuse = async (event: NewActivity) => {
-      await this.events.suspicious(event, req.ip);
-      return { valid: false, claims: null };
-    };
-    if (reason !== 'ok' || !claims) return refuse({ type: 'tamper.bad_stream_pass', reason, userId: claims?.uid ?? null, sessionId: claims?.sid ?? null, rigName: claims?.vm ?? null });
-    const s = await this.prisma.playSession.findUnique({ where: { id: claims.sid }, select: { id: true, userId: true, status: true, vmName: true, gameSlug: true, regionId: true } });
-    const about = { userId: claims.uid, sessionId: claims.sid, gameSlug: s?.gameSlug, regionId: s?.regionId, rigName: s?.vmName ?? claims.vm };
-    if (!s) return refuse({ type: 'tamper.bad_stream_pass', reason: 'no_such_session', ...about });
-    if (s.userId !== claims.uid) return refuse({ type: 'tamper.second_account', reason: 'other_players_session', ...about, userId: s.userId, data: { otherUser: claims.uid } });
-    if (s.status !== 'running') return refuse({ type: 'tamper.reused_stream_pass', reason: `session_${s.status}`, ...about });
-    if (claims.vm !== (s.vmName ?? 'local')) return refuse({ type: 'tamper.bad_stream_pass', reason: 'other_machine', ...about, data: { machine: claims.vm } });
-    return { valid: true, claims };
+    const claims = await this.passes.check(dto.token, req.ip);
+    return { valid: !!claims, claims };
   }
 
   /**
@@ -283,7 +290,7 @@ export class InfraController {
    * Orders come from the database only; the machine checks them against its launcher's own records before it acts.
    */
   @Public()
-  @Throttle({ default: { limit: 600, ttl: 60_000 } })
+  @Throttle({ default: { limit: 60_000, ttl: 60_000 } }) // one stream manager asks for every PC somebody plays on
   @Post('rigs/launch')
   @HttpCode(200)
   async launch(@Req() req: RawBodyRequest<Request>, @Headers('x-nimbus-signature') signature: string | undefined, @Body() dto: RigSyncDto) {
@@ -291,13 +298,36 @@ export class InfraController {
     return this.launches.sync(dto.vm, dto.launch ?? null, dto.clean ?? null);
   }
 
+  /** Stream manager → API, every few seconds: the PCs there are. Answers when the library changed: older PCs have to start again to see it. */
+  @Public()
+  @Throttle({ default: { limit: 600, ttl: 60_000 } })
+  @Post('rigs/pool')
+  @HttpCode(200)
+  async managed(@Req() req: RawBodyRequest<Request>, @Headers('x-nimbus-signature') signature: string | undefined, @Body() dto: ManagedPcsDto) {
+    await this.signed(req, signature, 'rig_pool');
+    if (this.rigs.provider !== 'managed') throw new ConflictException('RIG_SOURCE is not stream-manager');
+    const { busy } = await this.rigs.take(dto.pcs, this.config.get<string>('RIG_REGION') ?? 'mumbai');
+    return { busy, libraryChangedAt: await this.launches.libraryChangedAt() };
+  }
+
+  /** Stream manager → API: `rigs/launch` for all its empty PCs in one question. */
+  @Public()
+  @Throttle({ default: { limit: 1200, ttl: 60_000 } })
+  @Post('rigs/launch-many')
+  @HttpCode(200)
+  async launchMany(@Req() req: RawBodyRequest<Request>, @Headers('x-nimbus-signature') signature: string | undefined, @Body() dto: RigNamesDto) {
+    await this.signed(req, signature, 'rig_launch');
+    return { answers: await this.launches.syncMany(dto.vms) };
+  }
+
   /** Rig → API, once after each start: what it has to set up before it takes a player. */
   @Public()
+  @Throttle({ default: { limit: 1200, ttl: 60_000 } })
   @Post('rigs/setup')
   @HttpCode(200)
-  async setup(@Req() req: RawBodyRequest<Request>, @Headers('x-nimbus-signature') signature: string | undefined, @Body() dto: RigNameDto) {
+  async setup(@Req() req: RawBodyRequest<Request>, @Headers('x-nimbus-signature') signature: string | undefined, @Body() dto: RigSetupDto) {
     await this.signed(req, signature, 'rig_setup');
-    return { ...(await this.launches.setup(dto.vm)), passSecret: this.tokens.ownSecret(dto.vm) };
+    return { ...(await this.launches.setup(dto.vm, dto.ip)), passSecret: this.tokens.ownSecret(dto.vm) };
   }
 
   private async signed(req: RawBodyRequest<Request>, signature: string | undefined, what: string) {
@@ -313,7 +343,7 @@ export class InfraController {
 @Global()
 @Module({
   controllers: [InfraController],
-  providers: [KubeService, VmPoolService, RigsService, StreamTokenService, InventoryService, InventoryPullerService, RigReportService, LaunchService],
+  providers: [KubeService, VmPoolService, RigsService, StreamTokenService, InventoryService, InventoryPullerService, RigReportService, LaunchService, StreamPassService, StreamGatewayService],
   exports: [KubeService, VmPoolService, RigsService, StreamTokenService, LaunchService],
 })
 export class InfraModule {}

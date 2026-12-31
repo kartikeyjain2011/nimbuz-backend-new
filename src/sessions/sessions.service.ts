@@ -5,6 +5,7 @@ import { publicGame } from '../games/games.service';
 import { LaunchService } from '../infra/launch.service';
 import { RigsService } from '../infra/rigs.service';
 import { StreamTokenService } from '../infra/stream-token.service';
+import { relayFor } from '../infra/turn';
 import { MetricsService } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ms, pgCode, retrying, type Tx } from '../prisma/sql';
@@ -454,8 +455,10 @@ export class SessionsService {
     const stream =
       s.status === 'running'
         ? {
-            // direct-to-VM agent (null until the VM has a nimbus.io/public-ip annotation)
+            // direct-to-VM agent (null until the VM has a nimbus.io/public-ip annotation), or this API's own door to it
             url: s.streamUrl,
+            // the relay for picture, sound and input, where the PCs have no address of their own
+            ...(this.rigs.provider === 'managed' && relayFor(s.id)),
             // shared signaling server — always available
             signalingUrl: this.tokens.signalingUrl({ ip: s.vmIp ?? '', vm: s.vmName ?? 'local', region: s.regionId }),
             // the plan's limits, not the starting picture: the player may switch up to them while playing

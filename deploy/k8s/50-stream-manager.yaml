@@ -49,7 +49,7 @@ spec:
             - { name: NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
             - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
             - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
-          # API_URL, INVENTORY_SECRET, PCS. Without them it stands by and touches nothing
+          # with API_URL and INVENTORY_SECRET every PC of the pool is prepared, given its orders and named to the backend
           envFrom: [{ configMapRef: { name: nimbuz-stream-manager-settings } }, { secretRef: { name: nimbuz-stream-manager, optional: true } }]
           ports: [{ name: http, containerPort: 8080 }]
           readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
@@ -93,6 +93,12 @@ apiVersion: v1
 kind: ConfigMap
 metadata: { name: nimbuz-stream-manager-settings, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz } }
 data:
+  API_URL: http://nimbus-api.nimbusplay.svc.cluster.local:4000
+  # a PC looks for new and removed games this often. While games are being installed on one of INSTALLERS, that PC is asked instead
+  SCAN_MINUTES: "30"
+  INSTALLERS: golden-windows-build
+  # so many PCs prepare themselves at the same time
+  PREPARE_AT_ONCE: "6"
   GPU_NODES: "10.0.2.15,10.0.2.165,10.0.2.233"
   # 48 Standard (8 GB) and 12 Performance (16 GB): 18 + 3 on 10.0.2.15 and 10.0.2.233, 12 + 6 on 10.0.2.165. pc-small and pc-big
   # are two of them, so the pool makes 47 + 11. golden-windows-build uses a Performance place on 10.0.2.165 while it is on:

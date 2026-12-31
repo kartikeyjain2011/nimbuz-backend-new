@@ -530,13 +530,14 @@ model Rig {
   region        Region       @relation(fields: [regionId], references: [id])
   /// lowest plan it is meant for; it also serves every plan below
   tier          PlanId
-  provider      String // kubevirt | fixed | simulated
+  provider      String // managed | kubevirt | fixed | simulated
   status        RigStatus    @default(offline)
   statusAt      DateTime     @default(now()) @db.Timestamptz(3)
   queueEntryId  String?      @unique
   queueEntry    QueueEntry?  @relation(fields: [queueEntryId], references: [id], onDelete: SetNull)
   sessionId     String?      @unique
   session       PlaySession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  /// managed: where it is inside the cluster
   publicIp      String?
   /// its own address, when it isn't built from the public IP
   streamUrl     String?
@@ -544,6 +545,8 @@ model Rig {
   failures      Int          @default(0)
   retryAt       DateTime?    @db.Timestamptz(3)
   note          String?
+  /// managed: the stream manager named it
+  seenAt        DateTime?    @db.Timestamptz(3)
   /// what the machine last said about itself. A change nobody made is written to the log as tampering
   reportedAt    DateTime?    @db.Timestamptz(3)
   bootedAt      DateTime?    @db.Timestamptz(3)

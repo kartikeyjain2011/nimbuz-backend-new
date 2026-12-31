@@ -71,7 +71,9 @@ export class LaunchService {
   }
 
   /** What a machine that has just started needs to know: its own address, and the ids of the installed games at their stores. */
-  async setup(vm: string) {
+  async setup(vm: string, ip?: string) {
+    // a PC in the cluster has a new address after every start
+    if (ip) await this.prisma.$executeRaw`UPDATE "Rig" SET "publicIp" = ${ip}, "updatedAt" = clock_timestamp() WHERE "name" = ${vm} AND "provider" = 'managed' AND "publicIp" IS DISTINCT FROM ${ip}`;
     const rig = await this.prisma.rig.findUnique({ where: { name: vm }, select: { publicIp: true, tier: true } });
     if (!rig) throw new NotFoundException(`${vm} is not one of our machines`);
     const games = await this.prisma.gameInstall.findMany({
@@ -82,6 +84,20 @@ export class LaunchService {
     const of = (launcher: GameLauncher) => games.filter((g) => g.launcher === launcher).map(({ launcher: _, sizeBytes, ...g }) => ({ ...g, sizeBytes: String(sizeBytes ?? 0) }));
     // the most this PC ever shows, whoever plays on it; the player's own plan is in their pass
     return { publicIp: rig.publicIp, picture: { ...pixels(PLANS[rig.tier].maxResolution), fps: PLANS[rig.tier].maxFps }, epic: of('epic'), ubisoft: of('ubisoft') };
+  }
+
+  /** The same question for many machines at once. Only those with something to do are in the answer; most of them are empty. */
+  async syncMany(vms: string[]): Promise<Record<string, { order: RigOrder | null; watch: string | null }>> {
+    const due = await this.prisma.$queryRaw<{ name: string }[]>`
+      SELECT "rigName" AS name FROM "GameLaunch" WHERE "cleanedAt" IS NULL AND "rigName" = ANY(${vms}::text[])
+      UNION SELECT "name" FROM "Rig" WHERE "status" = 'releasing' AND "name" = ANY(${vms}::text[])`;
+    return Object.fromEntries(await Promise.all(due.map(async ({ name }) => [name, await this.sync(name, null)] as const)));
+  }
+
+  /** When a game last came to or left the library. A PC that was started before that doesn't see it. */
+  async libraryChangedAt() {
+    const [r] = await this.prisma.$queryRaw<{ at: Date | null }[]>`SELECT max(GREATEST("firstSeenAt", "missingSince")) AS at FROM "GameInstall"`;
+    return r.at;
   }
 
   /** One exchange with a machine: its facts in, its next order out. */
@@ -123,7 +139,7 @@ export class LaunchService {
   private async wash(tx: Tx, vm: string, said: RigClean | null): Promise<{ order: RigOrder | null; watch: null }> {
     const [rig] = await tx.$queryRaw<{ regionId: string; note: string | null; last: string | null }[]>`
       SELECT r."regionId", r."note", (SELECT s."id" FROM "PlaySession" s WHERE s."vmName" = r."name" ORDER BY s."startedAt" DESC LIMIT 1) AS last
-      FROM "Rig" r WHERE r."name" = ${vm} AND r."provider" = 'fixed' AND r."status" = 'releasing' FOR NO KEY UPDATE OF r`;
+      FROM "Rig" r WHERE r."name" = ${vm} AND r."provider" IN ('managed', 'fixed') AND r."status" = 'releasing' FOR NO KEY UPDATE OF r`;
     if (!rig) return { order: null, watch: null };
     const id = rig.last ?? 'first';
     if (said?.id !== id) return { order: { do: 'clean', id }, watch: null };

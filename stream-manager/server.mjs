@@ -1,13 +1,14 @@
 // Nimbus stream manager: looks after every player PC in the cluster. Two run, one leads (leader.mjs).
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
+import { Crew, Orders, gate } from './crew.mjs';
 import { Kube } from './kube.mjs';
 import { whileLeading } from './leader.mjs';
 import { Pc } from './pc.mjs';
-import { Pool } from './pool.mjs';
+import { Pool, TIER } from './pool.mjs';
 
 export class ApiError extends Error {
   name = 'ApiError';
@@ -28,7 +29,7 @@ export const backend = (url, secret) => async (path, body) => {
   return JSON.parse(answer);
 };
 
-export function metrics(pcs, leading, pool = null) {
+export function metrics(pcs, leading, pool = null, crew = null) {
   const states = ['free', 'playing', 'preparing', 'resetting', 'trouble', 'starting'];
   const lines = ['# TYPE nimbuz_manager_leading gauge', `nimbuz_manager_leading ${leading ? 1 : 0}`];
   if (!leading) return lines.join('\n') + '\n';
@@ -38,6 +39,7 @@ export function metrics(pcs, leading, pool = null) {
   each('nimbuz_pc_reset_seconds', 'gauge', (p) => p.lastResetSeconds);
   each('nimbuz_pc_resets_total', 'counter', (p) => p.resets);
   each('nimbuz_pc_repairs_total', 'counter', (p) => p.repairs);
+  if (crew) lines.push('# TYPE nimbuz_backend_ok gauge', `nimbuz_backend_ok ${crew.trouble ? 0 : 1}`, '# TYPE nimbuz_pcs_ready gauge', `nimbuz_pcs_ready ${pcs.filter((p) => p.state === 'free' && p.takesPlayers()).length}`, ...(crew.lastScan ? ['# TYPE nimbuz_library_scanned_seconds_ago gauge', `nimbuz_library_scanned_seconds_ago ${Math.round((Date.now() - Date.parse(crew.lastScan.at)) / 1000)}`] : []));
   if (pool) {
     lines.push('# TYPE nimbuz_pool_pcs gauge', ...pool.nodes.flatMap((n) => Object.keys(pool.want).map((t) => `nimbuz_pool_pcs{node="${n.name}",tier="${t}"} ${pool.pcs.filter((p) => p.node === n.name && p.tier === t).length}`)));
     lines.push('# TYPE nimbuz_node_ok gauge', ...pool.nodes.map((n) => `nimbuz_node_ok{node="${n.name}"} ${n.ok ? 1 : 0}`));
@@ -68,13 +70,14 @@ async function main() {
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => stop.abort());
 
   let pcs = [];
+  let crew = null;
   let pool = null;
   let leading = false;
   createServer((q, r) => {
     const send = (code, type, body) => r.writeHead(code, { 'content-type': type }).end(body);
     if (q.url === '/healthz') return send(stop.signal.aborted ? 503 : 200, 'text/plain', 'ok');
-    if (q.url === '/metrics') return send(200, 'text/plain; version=0.0.4', metrics(pcs, leading, pool));
-    if (q.url === '/status') return send(200, 'application/json', JSON.stringify({ me, leading, engine: engine?.version ?? null, pool: pool && { nodes: pool.nodes.map((n) => ({ name: n.name, ok: n.ok })), pcs: pool.pcs.map(({ name, tier, node, up }) => ({ name, tier, node, up })), short: pool.short, trouble: pool.trouble || undefined }, pcs: pcs.map((p) => ({ name: p.name, state: p.state, trouble: p.trouble || undefined, resets: p.resets, repairs: p.repairs, lastResetSeconds: p.lastResetSeconds })) }));
+    if (q.url === '/metrics') return send(200, 'text/plain; version=0.0.4', metrics(crew?.list() ?? pcs, leading, pool, crew));
+    if (q.url === '/status') return send(200, 'application/json', JSON.stringify({ me, leading, engine: engine?.version ?? null, pool: pool && { nodes: pool.nodes.map((n) => ({ name: n.name, ok: n.ok })), pcs: pool.pcs.map(({ name, tier, node, up }) => ({ name, tier, node, up })), short: pool.short, trouble: pool.trouble || undefined }, library: crew && { changedAt: crew.libraryChangedAt ? new Date(crew.libraryChangedAt).toISOString() : null, lastScan: crew.lastScan, installing: crew.installing ?? false, trouble: crew.trouble || undefined }, pcs: (crew?.list() ?? pcs).map((p) => ({ name: p.name, state: p.state, trouble: p.trouble || undefined, resets: p.resets, repairs: p.repairs, lastResetSeconds: p.lastResetSeconds })) }));
     send(404, 'text/plain', 'no');
   }).listen(Number(env.PORT ?? 8080));
 
@@ -84,15 +87,29 @@ async function main() {
     await new Promise((ok) => stop.signal.addEventListener('abort', ok));
     return process.exit(0);
   }
-  log(`${names.length} PCs, engine ${engine?.version ?? 'as installed'}, waiting for the lead`);
+  log(`${names.length || 'all'} PCs, engine ${engine?.version ?? 'as installed'}, waiting for the lead`);
   await whileLeading(kube, env.LEASE ?? 'nimbuz-stream-manager', me, async (signal) => {
     log('leading');
     leading = true;
-    pcs = api ? names.map((name) => new Pc({ name, kube, api, files, engine, log })) : [];
     if (env.POOL) pool = new Pool({ kube, want: JSON.parse(env.POOL), nodes: (env.GPU_NODES ?? '').split(',').filter(Boolean), perNode: Number(env.PCS_PER_NODE ?? 20), log });
+    if (api) {
+      const orders = new Orders(api);
+      // a question without news goes together with those of the other PCs
+      const ask = (path, body) => (path === 'rigs/launch' && !body.launch && !body.clean ? orders.ask(body.vm) : api(path, body));
+      const slot = gate(Number(env.PREPARE_AT_ONCE ?? 6));
+      const which = createHash('sha256').update(`${env.API_URL}|${env.INVENTORY_SECRET}`).digest('hex').slice(0, 16);
+      // PCS: only these; otherwise every PC of the pool
+      const tiers = new Map();
+      for (const n of names) tiers.set(n, (await kube.vm(n)).metadata.labels?.[TIER] ?? 'standard');
+      crew = new Crew({
+        kube, api, log, installers: (env.INSTALLERS ?? '').split(',').map((s) => s.trim()).filter(Boolean), scanEvery: Number(env.SCAN_MINUTES ?? 30) * 60e3,
+        names: () => (names.length ? names.map((name) => ({ name, tier: tiers.get(name) })) : (pool?.pcs.filter((p) => !p.lost) ?? [])),
+        make: (name) => new Pc({ name, kube, api: ask, files, engine, log, slot, backend: which, scanAfter: Infinity, spread: 60e3, onScan: (pc, r) => crew.scanned(pc, r) }),
+      });
+    }
     // also with no PC at all the lead lasts until it is lost
-    await Promise.all([new Promise((ok) => (signal.aborted ? ok() : signal.addEventListener('abort', ok))), ...pcs.map((p) => p.run(signal)), pool?.run(signal)]);
-    pool = null;
+    await Promise.all([new Promise((ok) => (signal.aborted ? ok() : signal.addEventListener('abort', ok))), crew?.run(signal), pool?.run(signal)]);
+    pool = crew = null;
     leading = false;
   }, stop.signal, log);
   log('no longer leading');

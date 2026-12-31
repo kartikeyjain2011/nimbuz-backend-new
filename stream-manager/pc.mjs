@@ -20,6 +20,15 @@ export class Pc {
   repairs = 0;
   lastResetSeconds = null;
   answeredAt = 0;
+  /** where it is in the cluster, and since when it runs */
+  ip = null;
+  startedAt = 0;
+  /** taken out for a moment: gets no player */
+  withdrawn = false;
+  /** what it does next when nobody is on it: 'fresh' = start as new, 'scan' = look for new games, 'fresh-scan' = both */
+  wants = null;
+  /** asked before an empty PC is started as new. False = a player has it */
+  withdraw = async () => true;
   #pod = null;
   #facts = null;
   #clean = null;
@@ -29,13 +38,18 @@ export class Pc {
   #nextScan;
   #nextWarm;
 
-  /** `files`: the helper programs. `engine`: { version, zip, updater }, or null = the PC keeps what its Windows has. */
-  constructor({ name, kube, api, files, engine = null, log, now = Date.now, scanAfter = HOUR }) {
-    Object.assign(this, { name, kube, api, files, engine, log: (...a) => log(name, ...a), now });
+  /**
+   * `files`: the helper programs. `engine`: { version, zip, updater }, or null = the PC keeps what its Windows has.
+   * `backend`: which one it is prepared for; another one has other secrets. `slot`: lets a few PCs prepare themselves at a time.
+   */
+  constructor({ name, kube, api, files, engine = null, log, now = Date.now, scanAfter = HOUR, backend = '', slot = (job) => job(), onScan = () => {}, spread = 0 }) {
+    Object.assign(this, { name, kube, api, files, engine, log: (...a) => log(name, ...a), now, slot, onScan });
     this.#nextScan = now() + scanAfter;
-    this.#nextWarm = now() + 8e3;
-    this.release = sha(JSON.stringify([Object.entries(files).map(([n, b]) => [n, sha(b)]), engine && [engine.version, sha(engine.zip)]])).slice(0, 16);
+    this.#nextWarm = now() + 8e3 + Math.random() * spread;
+    this.release = sha(JSON.stringify([backend, Object.entries(files).map(([n, b]) => [n, sha(b)]), engine && [engine.version, sha(engine.zip)]])).slice(0, 16);
   }
+
+  takesPlayers = () => (this.state === 'free' || this.state === 'playing') && !this.withdrawn && this.now() - this.answeredAt < 60e3;
 
   /** Only a PC that forgets everything at every start may be touched: never golden, never one that keeps its disk. */
   async #mine() {
@@ -53,18 +67,25 @@ export class Pc {
     const pod = await this.kube.podOf(this.name);
     if (!pod) throw new Error('it is not running');
     if (this.#pod?.uid === pod.uid) return;
+    if (this.state === 'free') this.state = 'preparing'; // it started again by itself
     await this.#mine();
     this.#pod = pod;
+    this.ip = pod.ip;
+    this.startedAt = pod.startedAt;
     try {
       // whoever led before us has prepared it, and somebody may be playing on it: nothing is done twice
       if (pod.notes[NOTE] === this.release) return this.log('taken over as it is');
       this.state = 'preparing';
-      await this.#install();
-      await this.#installEngine().catch((e) => this.log(`the stream engine stays as it is: ${e.message}`));
-      const r = await this.#helper('Ready', await this.api('rigs/setup', { vm: this.name }));
-      if (!r.ready) throw new Error(`not ready: ${r.problems.join('; ')}`);
-      await this.kube.annotatePod(pod.name, { [NOTE]: this.release });
-      this.log(`ready (Epic ${r.epic}, Ubisoft ${r.ubisoft}, EA ${r.ea} games)${r.problems.length ? `, ${r.problems.join('; ')}` : ''}`);
+      await this.slot(async () => {
+        await this.#install();
+        await this.#installEngine().catch((e) => this.log(`the stream engine stays as it is: ${e.message}`));
+        const r = await this.#helper('Ready', await this.api('rigs/setup', { vm: this.name, ...(pod.ip && { ip: pod.ip }) }));
+        // one game that isn't there is no reason to keep a PC from everyone. Anything else is
+        const bad = r.problems.filter((p) => !/^(Epic|Ubisoft|EA): /.test(p));
+        if (!r.ready && (!r.address || bad.length)) throw new Error(`not ready: ${(bad.length ? bad : r.problems).join('; ')}`);
+        await this.kube.annotatePod(pod.name, { [NOTE]: this.release });
+        this.log(`ready (Epic ${r.epic}, Ubisoft ${r.ubisoft}, EA ${r.ea} games)${r.problems.length ? `, ${r.problems.join('; ')}` : ''}`);
+      });
     } catch (e) {
       this.#pod = null;
       throw e;
@@ -157,9 +178,23 @@ export class Pc {
       return this.#facts?.program ? 1500 : 400;
     }
     this.state = 'free';
-    if (this.now() >= this.#nextScan) {
-      this.#nextScan = this.now() + HOUR;
+    if (this.wants === 'fresh' || this.wants === 'fresh-scan') {
+      const then = this.wants === 'fresh-scan' ? 'scan' : null;
+      this.wants = null;
+      if (!(await this.withdraw())) return 700;
+      try {
+        await this.startAsNew(signal);
+        this.wants = then;
+      } finally {
+        this.withdrawn = false;
+      }
+      return 200;
+    }
+    if (this.wants === 'scan' || this.now() >= this.#nextScan) {
+      this.wants = null;
+      this.#nextScan = this.#nextScan === Infinity ? Infinity : this.now() + HOUR;
       const r = await this.api('inventory', await this.#helper('Scan'));
+      this.onScan(this.name, r);
       this.log(`scan: ${r.received} installed, ${r.created} new, ${r.missing} gone (${r.status})`);
     } else if (this.now() >= this.#nextWarm) {
       // nobody here: Steam and Epic wait at their sign-in, so the next player sees it at once
@@ -177,10 +212,15 @@ export class Pc {
     if (!this.#idle || now - this.#silentSince < SILENT_MS || now - this.#repairedAt < AGAIN_MS) return;
     const { order, watch } = await this.api('rigs/launch', { vm: this.name });
     if (order || watch) return void (this.#idle = false);
+    if (!(await this.withdraw())) return;
     this.#repairedAt = now;
     this.repairs++;
     this.log(`silent for ${Math.round((now - this.#silentSince) / 1000)} s with nobody on it: starting it as new`);
-    await this.startAsNew(signal);
+    try {
+      await this.startAsNew(signal);
+    } finally {
+      this.withdrawn = false;
+    }
   }
 
   async run(signal) {

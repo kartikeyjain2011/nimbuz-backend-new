@@ -3,11 +3,17 @@ import { ConfigService } from '@nestjs/config';
 import { PlanId, Prisma } from '@prisma/client';
 import { tier } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
-import { ms, type Tx } from '../prisma/sql';
+import { ms, retrying, type Tx } from '../prisma/sql';
 import { StreamTokenService } from './stream-token.service';
 import { VmPoolService } from './vm-pool.service';
 
-export type RigProvider = 'kubevirt' | 'fixed' | 'simulated' | 'none';
+export type RigProvider = 'managed' | 'kubevirt' | 'fixed' | 'simulated' | 'none';
+/** A PC as the stream manager names it. `ready`: prepared, and nobody's session is being cleaned off it. */
+export type ManagedPc = { name: string; tier: 'standard' | 'performance'; ready: boolean; ip?: string; note?: string };
+/** A PC the manager hasn't named for this long gets no new player. */
+const UNSEEN_MS = 45_000;
+/** One that is missing from its reports for this long is gone, and the game on it with it. */
+const GONE_MS = 150_000;
 export type FixedRig = { name: string; region: string; tier: PlanId; publicIp?: string; streamUrl: string };
 type Wanted = { name: string; region: string; tier: PlanId; publicIp?: string; streamUrl?: string; available: boolean; note?: string; reclaim?: boolean };
 
@@ -53,11 +59,14 @@ export class RigsService implements OnModuleInit {
     const production = config.get('NODE_ENV') === 'production';
     this.fixed = fixedRigs(config.get<string>('FIXED_RIG'), production);
     if (this.fixed.length && pool.enabled) throw new Error('Set either FIXED_RIG or K8S_API_URL, not both');
-    this.provider = this.fixed.length ? 'fixed' : pool.enabled ? 'kubevirt' : production ? 'none' : 'simulated';
+    // the PCs in the cluster: the stream manager makes, prepares and resets them, and tells us which there are (take)
+    const managed = config.get('RIG_SOURCE') === 'stream-manager';
+    if (managed && (this.fixed.length || pool.enabled)) throw new Error('RIG_SOURCE=stream-manager goes neither with FIXED_RIG nor with K8S_API_URL');
+    this.provider = this.fixed.length ? 'fixed' : managed ? 'managed' : pool.enabled ? 'kubevirt' : production ? 'none' : 'simulated';
   }
 
   async onModuleInit() {
-    if (this.provider === 'none') this.log.error('No machines: set K8S_API_URL and K8S_TOKEN. Until then nobody can join a queue.');
+    if (this.provider === 'none') this.log.error('No machines: set RIG_SOURCE=stream-manager. Until then nobody can join a queue.');
     if (this.provider === 'fixed') this.log.warn(`Fixed machines, one player each: ${this.fixed.map((r) => `${r.name} (${r.region}, ${r.tier})`).join(', ')}`);
     if (this.provider === 'simulated') this.log.warn('Simulated machines: the queue works, but there is no picture (set FIXED_RIG or K8S_API_URL)');
     await this.sync().catch((e) => this.log.error(`machines: ${(e as Error).message}`));
@@ -100,7 +109,7 @@ export class RigsService implements OnModuleInit {
         : Object.fromEntries((await this.prisma.region.findMany({ where: { online: true } })).map((r) => [r.id, { performance: 1, standard: 1 }]));
       return Object.entries(setup).flatMap(([region, tiers]) => Object.entries(tiers).flatMap(([t, n]) => Array.from({ length: n ?? 0 }, (_, i) => ({ name: `sim-${region}-${t}-${i + 1}`, region, tier: t as PlanId, available: true }))));
     }
-    if (this.provider === 'none') return [];
+    if (this.provider === 'none' || this.provider === 'managed') return [];
 
     const vms = await this.pool.list();
     // a machine marked for a session that is over: whoever should have shut it down didn't get to it
@@ -140,7 +149,9 @@ export class RigsService implements OnModuleInit {
           "updatedAt" = clock_timestamp()`;
     }
     const names = wanted.map((w) => w.name);
-    await this.prisma.$executeRaw`UPDATE "Rig" SET "status" = 'offline', "statusAt" = clock_timestamp(), "retryAt" = NULL, "note" = 'not in the pool any more', "updatedAt" = clock_timestamp() WHERE "status" = 'free' AND NOT ("name" = ANY(${names}::text[]))`;
+    await this.prisma.$executeRaw`
+      UPDATE "Rig" SET "status" = 'offline', "statusAt" = clock_timestamp(), "retryAt" = NULL, "note" = 'not in the pool any more', "updatedAt" = clock_timestamp()
+      WHERE "status" = 'free' AND NOT ("name" = ANY(${names}::text[])) AND NOT (${this.provider} = 'managed' AND "provider" = 'managed' AND "seenAt" > clock_timestamp() - ${ms(UNSEEN_MS)})`;
 
     // A session that runs on a machine nobody is written on (started before this table existed).
     await this.prisma.$executeRaw`
@@ -155,9 +166,41 @@ export class RigsService implements OnModuleInit {
       WHERE r."status" = 'held' AND NOT EXISTS (SELECT 1 FROM "QueueEntry" e WHERE e."id" = r."queueEntryId" AND e."status" = 'ready')`;
   }
 
-  /** Where a machine goes when its session is over: pool machines are shut down first, a fixed one is signed out first (LaunchService.wash). */
+  /**
+   * The stream manager's list of its PCs, every few seconds. Who has a PC is decided here alone: one that a player has, or
+   * that is being cleaned, only gets its time of day. Returns the regions that have a free one more, and the PCs that aren't empty.
+   */
+  async take(pcs: ManagedPc[], regionId: string): Promise<{ freed: string[]; busy: string[] }> {
+    if (this.provider !== 'managed') throw new Error('RIG_SOURCE is not stream-manager');
+    const list = pcs.map((p) => ({ name: p.name, tier: p.tier, ready: p.ready, ip: p.ip ?? null, note: p.note?.slice(0, 300) ?? null, url: this.tokens.directUrl({ vm: p.name, region: regionId, ip: '' }) }));
+    const rows = await retrying(() => this.prisma.$queryRaw<{ name: string; regionId: string; status: string; was: string | null }[]>`
+      WITH said AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(list)}::jsonb) AS x("name" text, "tier" text, "ready" boolean, "ip" text, "note" text, "url" text)),
+      was AS (SELECT r."name", r."status" FROM "Rig" r WHERE r."name" IN (SELECT "name" FROM said) ORDER BY r."name" FOR NO KEY UPDATE),
+      put AS (
+        INSERT INTO "Rig" AS r ("name", "regionId", "tier", "provider", "status", "publicIp", "streamUrl", "note", "seenAt")
+        SELECT said."name", ${regionId}, said."tier"::"PlanId", 'managed', (CASE WHEN said."ready" AND said."ip" IS NOT NULL THEN 'free' ELSE 'offline' END)::"RigStatus", said."ip", said."url", said."note", clock_timestamp()
+        FROM said LEFT JOIN was ON was."name" = said."name" ORDER BY said."name"
+        ON CONFLICT ("name") DO UPDATE SET
+          "regionId" = EXCLUDED."regionId", "tier" = EXCLUDED."tier", "provider" = 'managed', "streamUrl" = EXCLUDED."streamUrl", "publicIp" = COALESCE(EXCLUDED."publicIp", r."publicIp"), "seenAt" = clock_timestamp(),
+          "status" = CASE WHEN r."status" NOT IN ('free', 'offline') THEN r."status" WHEN EXCLUDED."status" = 'free' AND r."retryAt" > clock_timestamp() THEN 'offline' ELSE EXCLUDED."status" END,
+          "statusAt" = CASE WHEN r."status" NOT IN ('free', 'offline') OR r."status" = EXCLUDED."status" OR (EXCLUDED."status" = 'free' AND r."retryAt" > clock_timestamp()) THEN r."statusAt" ELSE clock_timestamp() END,
+          "note" = CASE WHEN r."retryAt" > clock_timestamp() OR r."status" = 'releasing' THEN r."note" ELSE EXCLUDED."note" END,
+          "retryAt" = CASE WHEN r."retryAt" > clock_timestamp() THEN r."retryAt" END, "updatedAt" = clock_timestamp()
+        -- nothing new is written down three times a minute, not every few seconds
+        WHERE r."seenAt" IS NULL OR r."seenAt" < clock_timestamp() - interval '15 seconds' OR r."provider" <> 'managed' OR r."tier" <> EXCLUDED."tier" OR r."streamUrl" IS DISTINCT FROM EXCLUDED."streamUrl" OR r."publicIp" IS DISTINCT FROM COALESCE(EXCLUDED."publicIp", r."publicIp")
+          OR (r."status" IN ('free', 'offline') AND r."status" <> EXCLUDED."status")
+        RETURNING r."name", r."status"::text AS status)
+      SELECT said."name", ${regionId}::text AS "regionId", COALESCE(put.status, was."status"::text) AS status, was."status"::text AS was
+      FROM said LEFT JOIN was ON was."name" = said."name" LEFT JOIN put ON put."name" = said."name"`);
+    return {
+      freed: [...new Set(rows.filter((r) => r.status === 'free' && r.was !== 'free').map((r) => r.regionId))],
+      busy: rows.filter((r) => r.status !== 'free' && r.status !== 'offline').map((r) => r.name),
+    };
+  }
+
+  /** Where a machine goes when its session is over: pool machines are shut down first, a fixed one is signed out and a managed one started as new first (LaunchService.wash). */
   private afterUse() {
-    return Prisma.sql`(CASE WHEN "provider" IN ('kubevirt', 'fixed') THEN 'releasing' ELSE 'free' END)::"RigStatus"`;
+    return Prisma.sql`(CASE WHEN "provider" IN ('managed', 'kubevirt', 'fixed') THEN 'releasing' ELSE 'free' END)::"RigStatus"`;
   }
 
   /** The session on this machine is over (inside the transaction that ends it). Returns the machine's name. */
@@ -228,6 +271,13 @@ export class RigsService implements OnModuleInit {
 
   /** Running sessions whose machine went down under them. */
   async lost(): Promise<string[]> {
+    if (this.provider === 'managed') {
+      // a manager that says nothing at all is no reason to end a game; one that names all the others is
+      const gone = await this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT s."id" FROM "PlaySession" s JOIN "Rig" r ON r."sessionId" = s."id", (SELECT max("seenAt") AS at FROM "Rig" WHERE "provider" = 'managed') newest
+        WHERE s."status" = 'running' AND r."provider" = 'managed' AND newest.at > clock_timestamp() - ${ms(UNSEEN_MS)} AND r."seenAt" < newest.at - ${ms(GONE_MS)}`;
+      return gone.map((s) => s.id);
+    }
     if (!this.pool.enabled) return [];
     const up = (await this.pool.list()).filter((v) => !v.stopped).map((v) => v.name);
     const suspects = await this.prisma.playSession.findMany({ where: { status: 'running', vmName: { not: null, notIn: up }, rig: { provider: 'kubevirt' } }, select: { id: true, vmName: true } });
