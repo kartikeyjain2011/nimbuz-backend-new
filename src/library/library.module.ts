@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, HttpCode, Injectable, Module, Param, Pat
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsOptional } from 'class-validator';
 import { CurrentUser, type AuthUser } from '../auth/auth';
-import { GamesService } from '../games/games.service';
+import { GamesService, publicGame } from '../games/games.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
 
@@ -26,7 +26,7 @@ export class LibraryService {
   list(userId: string, filter: 'all' | 'favorites' | 'recent' = 'all') {
     return this.prisma.libraryItem.findMany({
       where: { userId, hidden: false, ...(filter === 'favorites' && { favorite: true }), ...(filter === 'recent' && { lastPlayed: { not: null } }) },
-      include: { game: true },
+      include: { game: publicGame },
       orderBy: filter === 'recent' ? { lastPlayed: 'desc' } : { addedAt: 'desc' },
     });
   }
@@ -38,12 +38,12 @@ export class LibraryService {
       where: { userId_gameSlug: { userId, gameSlug: game.slug } },
       create: { userId, gameSlug: game.slug },
       update: { hidden: false },
-      include: { game: true },
+      include: { game: publicGame },
     });
   }
 
   update(userId: string, slug: string, dto: UpdateItemDto) {
-    return this.prisma.libraryItem.update({ where: { userId_gameSlug: { userId, gameSlug: slug } }, data: dto, include: { game: true } });
+    return this.prisma.libraryItem.update({ where: { userId_gameSlug: { userId, gameSlug: slug } }, data: dto, include: { game: publicGame } });
   }
 
   remove(userId: string, slug: string) {

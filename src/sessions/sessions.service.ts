@@ -1,154 +1,68 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { PlanId } from '@prisma/client';
-import { current, PLANS, tier, TRIAL } from '../common/plans';
-import { GamesService } from '../games/games.service';
+import { ConflictException, ForbiddenException, GoneException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { PlanId, PlaySession } from '@prisma/client';
+import { activePlan, choosesPicture, PLANS, startFps, startResolution } from '../common/plans';
+import { publicGame } from '../games/games.service';
+import { LaunchService } from '../infra/launch.service';
+import { RigsService } from '../infra/rigs.service';
 import { StreamTokenService } from '../infra/stream-token.service';
-import { VmPoolService } from '../infra/vm-pool.service';
+import { MetricsService } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { StatsService } from '../stats/stats.service';
+import { ms, pgCode, retrying, type Tx } from '../prisma/sql';
 import { SubscriptionsService } from '../subscriptions/subscriptions.service';
+import { StoresService } from '../stores/stores.service';
 import { TrialService } from '../subscriptions/trial.service';
-import { UsersService } from '../users/users.service';
-import { monthWindow, UsageService } from './usage.service';
+import { ActivityLog, type NewActivity } from '../activity/activity-log.service';
+import { AWAY_MS, failMessage, MAX_BOOTS, playTimes, type EndReason } from './play.rules';
+import { streamSample, type StreamNumbers } from './stream-sample';
+import { alreadyPlaying, QueueService } from './queue.service';
+import { usedInMonth, UsageService } from './usage.service';
 
-const AVG_SESSION_MIN = 45;
-const READY_TTL_MS = 2 * 60_000;
-const BOOT_GIVE_UP_MS = 5 * 60_000;
-const MAX_SESSION_MS = Number(process.env.MAX_SESSION_HOURS ?? 8) * 60 * 60_000;
+const LIVE = ['starting', 'running'] as const;
+const isLive = (s: { status: string }) => (LIVE as readonly string[]).includes(s.status);
 
+type StartOptions = { launcher?: string; resolution?: string; fps?: number; device?: { name: string; kind: string; userAgent?: string } };
+
+/**
+ * A play session, from "start playing" to the end:
+ *
+ *   starting  the machine is being switched on (KubeVirt only)
+ *   running   the machine is up. `connectedAt` is the first picture. `runningAt` is when the store has started the game: hours
+ *             and trial minutes count from there. A session without a game of its own to open counts from the picture
+ *   ended     it was played, or the player left before it began
+ *   failed    our side didn't work: nothing is counted, a trial pass is given back, the place in line is kept
+ *
+ * Nothing lives in this process's memory. Every step is a conditional update in one transaction, so any API process
+ * can take the next one, two at once do no harm, and a crash leaves nothing half done.
+ */
 @Injectable()
-export class SessionsService implements OnModuleInit, OnModuleDestroy {
+export class SessionsService {
   private readonly log = new Logger(SessionsService.name);
-  private sweeper?: NodeJS.Timeout;
-  private readonly trialTimers = new Map<string, NodeJS.Timeout>();
+  private readonly t = playTimes();
+
   constructor(
-    private readonly pool: VmPoolService,
-    private readonly tokens: StreamTokenService,
     private readonly prisma: PrismaService,
-    private readonly games: GamesService,
+    private readonly queue: QueueService,
+    private readonly rigs: RigsService,
+    private readonly tokens: StreamTokenService,
     private readonly subs: SubscriptionsService,
-    private readonly stats: StatsService,
-    private readonly users: UsersService,
     private readonly usage: UsageService,
     private readonly trial: TrialService,
+    private readonly events: ActivityLog,
+    private readonly metrics: MetricsService,
+    private readonly launches: LaunchService,
+    private readonly stores: StoresService,
   ) {}
 
-  /** No queueing or starting once the month's gaming hours are used up. */
-  private async assertHoursLeft(userId: string, plan: PlanId) {
-    const u = await this.usage.usage(userId, plan);
-    if (u.remainingSeconds <= 0) {
-      throw new ForbiddenException({
-        code: 'HOURS_EXHAUSTED',
-        message: `You've used all ${PLANS[plan].hoursPerMonth} gaming hours for this month. They reset on ${new Date(u.resetsAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', timeZone: 'Asia/Kolkata' })}.`,
-        resetsAt: u.resetsAt,
-      });
-    }
-  }
-
-  async regions() {
-    const regions = await this.prisma.region.findMany({ where: { online: true }, orderBy: { name: 'asc' } });
-    const running = await this.prisma.playSession.groupBy({ by: ['regionId'], where: { status: { in: ['starting', 'running'] } }, _count: true });
-    const waiting = await this.prisma.queueEntry.groupBy({ by: ['regionId'], where: { status: 'waiting' }, _count: true });
-    const count = (rows: { regionId: string; _count: number }[], id: string) => rows.find((r) => r.regionId === id)?._count ?? 0;
-    return regions.map((r) => {
-      const load = count(running, r.id) / r.capacity;
-      return { ...r, running: count(running, r.id), waiting: count(waiting, r.id), load: Math.min(1, load), status: load >= 1 ? 'full' : load > 0.75 ? 'busy' : 'available' };
-    });
-  }
-
-  /** Join the queue for a game. Requires a plan that covers the game; higher plans get priority. `trial` uses a ₹99 pass instead. */
-  async join(userId: string, slug: string, regionId: string, opts: { trial?: boolean } = {}) {
-    await this.users.ensure(userId);
-    if (opts.trial) return this.joinTrial(userId, slug, regionId);
-    const [game, plan, region] = await Promise.all([this.games.get(slug), this.subs.plan(userId), this.prisma.region.findUnique({ where: { id: regionId } })]);
-    if (!region?.online) throw new BadRequestException('Unknown or offline region');
-    if (!plan) throw new ForbiddenException({ code: 'NO_PLAN', message: 'Subscribe to start playing', requiredPlan: current(game.requiredPlan) });
-    if (tier(plan) < tier(game.requiredPlan)) throw new ForbiddenException({ code: 'UPGRADE_REQUIRED', message: `${game.title} needs the ${PLANS[current(game.requiredPlan)].name} plan`, requiredPlan: current(game.requiredPlan) });
-    await this.assertHoursLeft(userId, plan);
-
-    await this.prisma.queueEntry.updateMany({ where: { userId, status: { in: ['waiting', 'ready'] } }, data: { status: 'cancelled' } });
-    const entry = await this.prisma.queueEntry.create({ data: { userId, gameSlug: game.slug, regionId, plan, priority: PLANS[plan].queuePriority } });
-    await this.advance(regionId);
-    return this.status(userId, entry.id);
-  }
-
-  /** Trial queue: needs an unused ₹99 pass and a Standard-tier game. Separate line from paying players. */
-  private async joinTrial(userId: string, slug: string, regionId: string) {
-    const [game, pass, region] = await Promise.all([this.games.get(slug), this.trial.usablePass(userId), this.prisma.region.findUnique({ where: { id: regionId } })]);
-    if (!region?.online) throw new BadRequestException('Unknown or offline region');
-    if (!pass) throw new ForbiddenException({ code: 'NO_TRIAL', message: `Buy a ${TRIAL.minutes}-minute trial pass to play` });
-    if (tier(game.requiredPlan) > tier('trial')) {
-      throw new ForbiddenException({ code: 'TRIAL_GAME', message: `${game.title} isn't included in the trial — pick another game, or get the ${PLANS[current(game.requiredPlan)].name} plan`, requiredPlan: current(game.requiredPlan) });
-    }
-    await this.prisma.queueEntry.updateMany({ where: { userId, status: { in: ['waiting', 'ready'] } }, data: { status: 'cancelled' } });
-    const entry = await this.prisma.queueEntry.create({ data: { userId, gameSlug: game.slug, regionId, plan: 'trial', priority: 0, kind: 'trial', trialPassId: pass.id } });
-    await this.advance(regionId);
-    return this.status(userId, entry.id);
-  }
-
-  /**
-   * Promote waiting entries to "ready" while the region has free rigs; expire stale "ready" slots.
-   * Paying players (main queue) always go first; the trial queue only gets rigs when nobody paying is waiting,
-   * and never more than TRIAL.maxConcurrent trial sessions at once.
-   */
-  private async advance(regionId: string) {
-    await this.prisma.queueEntry.updateMany({ where: { regionId, status: 'ready', readyAt: { lt: new Date(Date.now() - READY_TTL_MS) } }, data: { status: 'expired' } });
-    const region = await this.prisma.region.findUniqueOrThrow({ where: { id: regionId } });
-    const ready = await this.prisma.queueEntry.count({ where: { regionId, status: 'ready' } });
-    const poolFree = await this.pool.freeFor(regionId, 'basic').catch(() => null);
-    let free =
-      poolFree !== null
-        ? poolFree - ready // real VMs: stopped, unleased rigs in this region
-        : region.capacity - ready - (await this.prisma.playSession.count({ where: { regionId, status: { in: ['starting', 'running'] } } }));
-    if (free <= 0) return;
-
-    const next = await this.prisma.queueEntry.findMany({ where: { regionId, status: 'waiting', kind: 'main' }, orderBy: [{ priority: 'desc' }, { createdAt: 'asc' }], take: free });
-    if (next.length) await this.prisma.queueEntry.updateMany({ where: { id: { in: next.map((e) => e.id) } }, data: { status: 'ready', readyAt: new Date() } });
-    free -= next.length;
-    if (free <= 0 || (await this.prisma.queueEntry.count({ where: { regionId, status: 'waiting', kind: 'main' } }))) return;
-
-    const trialsBusy =
-      (await this.prisma.playSession.count({ where: { regionId, status: { in: ['starting', 'running'] }, trialPassId: { not: null } } })) +
-      (await this.prisma.queueEntry.count({ where: { regionId, status: 'ready', kind: 'trial' } }));
-    const trialSlots = Math.min(free, TRIAL.maxConcurrent - trialsBusy);
-    if (trialSlots <= 0) return;
-    const trials = await this.prisma.queueEntry.findMany({ where: { regionId, status: 'waiting', kind: 'trial' }, orderBy: { createdAt: 'asc' }, take: trialSlots });
-    if (trials.length) await this.prisma.queueEntry.updateMany({ where: { id: { in: trials.map((e) => e.id) } }, data: { status: 'ready', readyAt: new Date() } });
-  }
-
-  async status(userId: string, id: string) {
-    const entry = await this.prisma.queueEntry.findUnique({ where: { id }, include: { game: { select: { slug: true, title: true, backdrop: true } }, region: true } });
+  /** Your turn: take the machine that was kept for you. Pressing it twice gives the same session. */
+  async start(userId: string, queueId: string, opts: StartOptions) {
+    const entry = await this.prisma.queueEntry.findUnique({ where: { id: queueId }, include: { session: { select: { id: true, status: true } } } });
     if (!entry || entry.userId !== userId) throw new NotFoundException('Queue entry not found');
-    if (entry.status === 'waiting') await this.advance(entry.regionId);
-    const fresh = await this.prisma.queueEntry.findUniqueOrThrow({ where: { id }, include: { game: { select: { slug: true, title: true, backdrop: true } }, region: true } });
+    if (entry.session && isLive(entry.session)) return this.get(userId, entry.session.id);
+    if (entry.kind === 'main') await this.stillAllowed(userId, entry.plan, queueId); // a plan or the month's hours can run out while waiting
+    // no machine for a game the player doesn't own, and it opens with the store that said so
+    const owned = await this.stores.require(userId, entry.gameSlug, opts.launcher);
+    opts = { ...opts, launcher: owned.launcher?.id ?? opts.launcher };
 
-    const ahead =
-      fresh.status === 'waiting'
-        ? await this.prisma.queueEntry.count({
-            // positions are per queue: trial players only count other trial players ahead of them
-            where: { regionId: fresh.regionId, kind: fresh.kind, status: 'waiting', OR: [{ priority: { gt: fresh.priority } }, { priority: fresh.priority, createdAt: { lt: fresh.createdAt } }] },
-          })
-        : 0;
-    const etaMinutes = fresh.status === 'waiting' ? Math.max(1, Math.round(((ahead + 1) * AVG_SESSION_MIN) / fresh.region.capacity)) : 0;
-    return { ...fresh, position: fresh.status === 'waiting' ? ahead + 1 : 0, etaMinutes };
-  }
-
-  async leave(userId: string, id: string) {
-    const r = await this.prisma.queueEntry.updateMany({ where: { id, userId, status: { in: ['waiting', 'ready'] } }, data: { status: 'cancelled' } });
-    if (!r.count) throw new NotFoundException('Queue entry not found');
-  }
-
-  /** Turn a "ready" queue slot into a running session. */
-  async start(userId: string, queueId: string, opts: { launcher?: string; resolution?: string; fps?: number; device?: { name: string; kind: string; userAgent?: string } }) {
-    const entry = await this.prisma.queueEntry.findUnique({ where: { id: queueId } });
-    if (!entry || entry.userId !== userId) throw new NotFoundException('Queue entry not found');
-    if (entry.status !== 'ready') throw new BadRequestException(`Queue entry is ${entry.status}, not ready`);
-    if (entry.kind !== 'trial') await this.assertHoursLeft(userId, entry.plan); // trials have their own fixed minutes
-    if (await this.prisma.playSession.count({ where: { userId, status: { in: ['starting', 'running'] } } })) {
-      throw new BadRequestException({ code: 'ALREADY_PLAYING', message: 'You already have a session running — end it first' });
-    }
-
-    const caps = PLANS[entry.plan];
     const device = opts.device
       ? await this.prisma.device.upsert({
           where: { userId_name: { userId, name: opts.device.name } },
@@ -156,125 +70,384 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           update: { lastSeenAt: new Date(), userAgent: opts.device.userAgent },
         })
       : null;
-
-    // claim the slot atomically so a double-click can't start two sessions (and lease two VMs)
-    const claimed = await this.prisma.queueEntry.updateMany({ where: { id: queueId, status: 'ready' }, data: { status: 'started' } });
-    if (!claimed.count) throw new BadRequestException('Queue entry was already started');
-    // a trial pass starts exactly one session — claim it before creating the session
-    if (entry.trialPassId) await this.trial.start(entry.trialPassId, queueId);
-
-    const [session] = await this.prisma.$transaction([
-      this.prisma.playSession.create({
-        data: {
-          userId,
-          gameSlug: entry.gameSlug,
-          regionId: entry.regionId,
-          plan: entry.plan,
-          launcher: opts.launcher,
-          resolution: opts.resolution ?? caps.maxResolution,
-          fps: Math.min(opts.fps ?? caps.maxFps, caps.maxFps),
-          status: this.pool.enabled ? 'starting' : 'running',
-          runningAt: this.pool.enabled ? null : new Date(),
-          deviceId: device?.id,
-          trialPassId: entry.trialPassId,
-        },
-      }),
-    ]);
-    if (entry.trialPassId) await this.prisma.trialPass.update({ where: { id: entry.trialPassId }, data: { sessionId: session.id } });
-    this.usage.notify(userId);
-    if (session.status === 'starting') void this.boot(session.id, entry.regionId, entry.plan, userId);
-    else if (session.trialPassId) this.scheduleTrialEnd(userId, session.id, session.runningAt!);
-    return this.get(userId, session.id);
-  }
-
-  /** Lease + boot a pool VM in the background; the client polls GET /sessions/:id. */
-  private async boot(sessionId: string, regionId: string, plan: PlanId, userId: string) {
     try {
-      const vm = await this.pool.acquire(regionId, plan, sessionId, userId);
-      const r = await this.prisma.playSession.updateMany({
-        where: { id: sessionId, status: 'starting' },
-        data: {
-          status: 'running',
-          runningAt: new Date(), // the hour meter starts now, not while the rig was booting
-          vmName: vm.name,
-          vmIp: vm.publicIp ?? vm.ip,
-          vmNode: vm.node,
-          streamUrl: this.tokens.directUrl({ ip: vm.ip, publicIp: vm.publicIp, vm: vm.name, region: regionId }),
-        },
-      });
+      const id = await retrying(() => this.prisma.$transaction((tx) => this.takeTurn(tx, userId, queueId, opts, device?.id)));
       this.usage.notify(userId);
-      if (r.count && plan === 'trial') this.scheduleTrialEnd(userId, sessionId, new Date());
-      if (!r.count) {
-        // user left (or the sweeper gave up) while the VM was booting
-        this.log.warn(`session ${sessionId} ended during boot — releasing ${vm.name}`);
-        await this.pool.release(vm.name).catch((e) => this.log.error(`release ${vm.name} failed: ${(e as Error).message}`));
-      }
+      this.queue.changed(entry.regionId);
+      return this.get(userId, id);
     } catch (e) {
-      this.log.error(`boot ${sessionId} failed: ${(e as Error).message}`);
-      await this.prisma.playSession.updateMany({ where: { id: sessionId, status: 'starting' }, data: { status: 'failed', failReason: (e as Error).message, endedAt: new Date() } });
+      if (e instanceof PassGone) {
+        await this.queue.leave(userId, queueId, 'no_access');
+        throw new ForbiddenException({ code: 'TRIAL_USED', message: 'This trial pass has already been used' });
+      }
+      if (pgCode(e) === '23505' && /one_live_per_machine/.test((e as Error).message ?? '')) await this.noteConflict(queueId);
+      // two at once: the other one won, and it is the same session
+      if (pgCode(e) !== '23505' && !(e instanceof TurnGone)) throw e;
+      return this.whyNot(userId, queueId);
     }
   }
 
-  /** Fail sessions stuck booting and end sessions nobody closed (tab closed, network lost), so rigs return to the pool. */
-  private async sweep() {
+  /** Everything or nothing: the turn is used, the machine is theirs, the trial pass is claimed and the session exists. */
+  private async takeTurn(tx: Tx, userId: string, queueId: string, opts: StartOptions, deviceId?: string) {
+    await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+    const [turn] = await tx.$queryRaw<{ gameSlug: string; regionId: string; plan: PlanId; kind: string; trialPassId: string | null; createdAt: Date; now: Date; name: string; publicIp: string | null; streamUrl: string | null }[]>`
+      WITH turn AS (
+        UPDATE "QueueEntry" SET "status" = 'started', "endReason" = 'started', "endedAt" = GREATEST(clock_timestamp(), "createdAt"), "updatedAt" = clock_timestamp()
+        WHERE "id" = ${queueId} AND "userId" = ${userId} AND "status" = 'ready' AND "readyExpiresAt" > clock_timestamp()
+        RETURNING "id", "gameSlug", "regionId", "plan", "kind", "trialPassId", "createdAt", "endedAt" AS now)
+      SELECT turn.*, r."name", r."publicIp", r."streamUrl" FROM turn JOIN "Rig" r ON r."queueEntryId" = turn."id" FOR NO KEY UPDATE OF r`;
+    if (!turn) throw new TurnGone();
+    const { now, plan, trialPassId } = turn;
+    const rig = { name: turn.name, regionId: turn.regionId, publicIp: turn.publicIp, streamUrl: turn.streamUrl };
+    const up = !this.rigs.boots;
+    const install = await this.launches.pick(tx, turn.gameSlug, rig.name, opts.launcher);
+
+    const s = await tx.playSession.create({
+      data: {
+        userId,
+        queueEntryId: queueId,
+        gameSlug: turn.gameSlug,
+        regionId: turn.regionId,
+        plan,
+        launcher: install?.launcher ?? opts.launcher,
+        ...(install && { launch: { create: { installId: install.id, rigName: rig.name } } }),
+        resolution: startResolution(opts.resolution, plan),
+        fps: startFps(opts.fps, plan),
+        status: up ? 'running' : 'starting',
+        startedAt: now,
+        bootAt: now,
+        rigReadyAt: up ? now : null,
+        vmName: rig.name,
+        ...(up && this.rigs.address(rig)),
+        deviceId,
+        trialPassId,
+      },
+    });
+    await tx.rig.update({ where: { name: rig.name }, data: { status: 'in_use', queueEntryId: null, sessionId: s.id, statusAt: now } });
+    const about = { userId, regionId: turn.regionId, queueEntryId: queueId, sessionId: s.id, trialPassId, rigName: rig.name, gameSlug: s.gameSlug };
+    const events: NewActivity[] = [
+      { type: 'queue.started', ...about, data: { line: turn.kind } },
+      { type: 'session.created', ...about, data: { game: s.gameSlug, plan, resolution: s.resolution, fps: s.fps, launcher: s.launcher } },
+    ];
+    if (trialPassId) {
+      // bought in time and waiting since: a pass that runs out in line still counts
+      if (!(await this.trial.claim(tx, trialPassId, s.id, turn.createdAt))) throw new PassGone();
+      events.push({ type: 'trial.started', ...about });
+    }
+    if (up) events.push({ type: 'session.rig_ready', ...about, data: { seconds: 0 } });
+    await this.events.add(tx, events);
+    return s.id;
+  }
+
+  private async stillAllowed(userId: string, joinedWith: PlanId, queueId: string) {
     try {
-      const stuck = await this.prisma.playSession.updateMany({
-        where: { status: 'starting', startedAt: { lt: new Date(Date.now() - BOOT_GIVE_UP_MS) } },
-        data: { status: 'failed', failReason: 'Timed out starting the rig', endedAt: new Date() },
-      });
-      if (stuck.count) this.log.warn(`failed ${stuck.count} sessions stuck starting`);
-      const stale = await this.prisma.playSession.findMany({ where: { status: 'running', startedAt: { lt: new Date(Date.now() - MAX_SESSION_MS) } }, select: { id: true, userId: true } });
-      for (const s of stale) await this.end(s.userId, s.id, 'max_length').catch((e) => this.log.error(`auto-end ${s.id}: ${(e as Error).message}`));
-
-      // trial passes: backstop for the exact timer (e.g. after an API restart) — kick anyone past the trial minutes
-      const overTrial = await this.prisma.playSession.findMany({
-        where: { status: 'running', trialPassId: { not: null }, runningAt: { lte: new Date(Date.now() - TRIAL.minutes * 60_000) } },
-        select: { id: true, userId: true },
-      });
-      for (const s of overTrial) await this.end(s.userId, s.id, 'trial_over').catch((e) => this.log.error(`trial-end ${s.id}: ${(e as Error).message}`));
-      // re-arm exact timers for trials that are still running (timers don't survive a restart)
-      const liveTrials = await this.prisma.playSession.findMany({ where: { status: 'running', trialPassId: { not: null }, runningAt: { not: null } }, select: { id: true, userId: true, runningAt: true } });
-      for (const s of liveTrials) if (!this.trialTimers.has(s.id)) this.scheduleTrialEnd(s.userId, s.id, s.runningAt!);
-
-      // monthly hours: end running sessions whose player just ran out of time (trials have their own limit above)
-      const running = await this.prisma.playSession.findMany({ where: { status: 'running', runningAt: { not: null }, trialPassId: null }, select: { id: true, userId: true, plan: true } });
-      for (const s of running) {
-        const u = await this.usage.usage(s.userId, s.plan);
-        await this.usage.record(s.userId).catch(() => null); // keep the stored monthly total current while they play
-        if (u.remainingSeconds > 0) continue;
-        this.log.log(`session ${s.id}: monthly hours used up — ending`);
-        await this.end(s.userId, s.id, 'quota').catch((e) => this.log.error(`quota-end ${s.id}: ${(e as Error).message}`));
-      }
+      const [plan, hours] = await Promise.all([this.subs.plan(userId), this.usage.usage(userId, joinedWith)]);
+      if (!plan) throw new ForbiddenException({ code: 'NO_PLAN', message: 'Your plan has ended. Renew it to keep playing.', requiredPlan: 'standard' });
+      this.usage.refuseWithoutHours(hours, joinedWith);
     } catch (e) {
-      this.log.error(`sweep failed: ${(e as Error).message}`);
+      // the machine is for someone who can play
+      if (e instanceof ForbiddenException) await this.queue.leave(userId, queueId, 'no_access').catch(() => {});
+      throw e;
     }
   }
 
-  onModuleInit() {
-    // every 30s: a player who runs out of hours is disconnected within half a minute
-    this.sweeper = setInterval(() => void this.sweep(), 30_000);
+  /** The machine kept for this player has someone else's session: our tables disagree, and the database refused it. */
+  private async noteConflict(queueId: string) {
+    const [rig] = await this.prisma.$queryRaw<{ name: string; regionId: string; sessionId: string }[]>`
+      SELECT r."name", r."regionId", s."id" AS "sessionId" FROM "Rig" r JOIN "PlaySession" s ON s."vmName" = r."name" AND s."status" IN ('starting', 'running') WHERE r."queueEntryId" = ${queueId}`;
+    if (!rig) return;
+    this.log.error(`${rig.name} was kept for ${queueId} but has the session ${rig.sessionId}`);
+    await this.events.recordAtMost(60, { type: 'rig.conflict', userId: null, regionId: rig.regionId, queueEntryId: queueId, sessionId: rig.sessionId, rigName: rig.name });
   }
 
-  onModuleDestroy() {
-    clearInterval(this.sweeper);
-    for (const t of this.trialTimers.values()) clearTimeout(t);
+  /** The turn couldn't be taken: say why, or hand over the session that already exists. */
+  private async whyNot(userId: string, queueId: string) {
+    const [e, live] = await Promise.all([
+      this.prisma.queueEntry.findUniqueOrThrow({ where: { id: queueId } }),
+      this.prisma.playSession.findFirst({ where: { userId, status: { in: [...LIVE] } }, select: { id: true, status: true, trialPassId: true, queueEntryId: true, game: { select: { slug: true, title: true } } } }),
+    ]);
+    if (live?.queueEntryId === queueId) return this.get(userId, live.id);
+    if (live) throw alreadyPlaying(live);
+    if (e.status === 'waiting') throw new ConflictException({ code: 'NOT_YOUR_TURN', message: "It isn't your turn yet." });
+    if (e.status === 'started') throw new GoneException({ code: 'TURN_USED', message: 'This session is already over. Join again to play.' });
+    throw new GoneException({ code: 'TURN_GONE', message: "You didn't start in time, so the machine went to the next player. Join again to play." });
   }
 
-  /** End a trial session exactly TRIAL.minutes after it became playable (the sweeper is the backstop). */
-  private scheduleTrialEnd(userId: string, sessionId: string, runningAt: Date) {
-    clearTimeout(this.trialTimers.get(sessionId));
-    const ms = Math.max(0, runningAt.getTime() + TRIAL.minutes * 60_000 - Date.now());
-    this.trialTimers.set(
-      sessionId,
-      setTimeout(() => {
-        this.trialTimers.delete(sessionId);
-        this.log.log(`trial session ${sessionId}: ${TRIAL.minutes} minutes up — ending`);
-        void this.end(userId, sessionId, 'trial_over').catch((e) => this.log.error(`trial-end ${sessionId}: ${(e as Error).message}`));
-      }, ms),
+  /* ---------- the machine ---------- */
+
+  /** One round for every machine that is starting. Called every few seconds by every API process. */
+  async startMachines() {
+    if (!this.rigs.boots) return;
+    const starting = await this.prisma.$queryRaw<{ id: string; userId: string; regionId: string; vmName: string; late: boolean }[]>`
+      SELECT "id", "userId", "regionId", "vmName", "bootAt" < clock_timestamp() - ${ms(this.t.boot)} AS late FROM "PlaySession" WHERE "status" = 'starting' AND "vmName" IS NOT NULL`;
+    await Promise.all(
+      starting.map(async (s) => {
+        try {
+          const up = await this.rigs.startStep(s.vmName, s.id, s.userId);
+          if (up) await this.machineUp(s, up);
+          else if (s.late) await this.machineFailed(s, `not up after ${this.t.boot / 1000} s`);
+        } catch (e) {
+          // a cluster that doesn't answer for a moment is no reason to give up; the time limit is
+          const { message, status } = e as Error & { status?: number };
+          if (s.late || status === 404 || (status === undefined && !/fetch failed|aborted|timeout/i.test(message))) await this.machineFailed(s, message).catch((x) => this.log.error(`${s.id}: ${(x as Error).message}`));
+          else this.log.warn(`starting ${s.vmName}: ${message}`);
+        }
+      }),
     );
   }
 
-  /** Session state; while running, includes a fresh short-lived token for the streaming agent. */
+  private async machineUp(s: { id: string; userId: string; regionId: string; vmName: string }, up: { ip: string; node?: string }) {
+    const rig = await this.prisma.rig.findUniqueOrThrow({ where: { name: s.vmName } });
+    const at = this.rigs.address(rig, up);
+    const ready = await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        const [r] = await tx.$queryRaw<{ seconds: number }[]>`
+          UPDATE "PlaySession" SET "status" = 'running', "rigReadyAt" = GREATEST(clock_timestamp(), "startedAt"), "vmIp" = ${at.vmIp}, "vmNode" = ${at.vmNode}, "streamUrl" = ${at.streamUrl}, "updatedAt" = clock_timestamp()
+          WHERE "id" = ${s.id} AND "status" = 'starting' AND "vmName" = ${s.vmName} RETURNING extract(epoch FROM clock_timestamp() - "bootAt")::float8 AS seconds`;
+        if (!r) return null; // the player left meanwhile; the machine is being shut down already
+        await this.rigs.started(tx, s.vmName);
+        await this.events.add(tx, [{ type: 'session.rig_ready', userId: s.userId, regionId: s.regionId, sessionId: s.id, rigName: s.vmName, data: { seconds: Math.round(r.seconds) } }]);
+        return r;
+      }),
+    );
+    if (!ready) return;
+    this.metrics.rigStart.observe(ready.seconds);
+    this.usage.notify(s.userId);
+    this.queue.changed(s.regionId);
+  }
+
+  /** It didn't start: give the player another free machine if there is one, else call the session off. */
+  private async machineFailed(s: { id: string; userId: string; regionId: string; vmName: string }, why: string) {
+    this.log.error(`${s.vmName} failed to start for ${s.id}: ${why}`);
+    const next = await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        // same lock as handing out turns: the machine must not be given to two people
+        await tx.$queryRaw`SELECT 1 FROM "Region" WHERE "id" = ${s.regionId} FOR NO KEY UPDATE`;
+        const [mine] = await tx.$queryRaw<{ plan: PlanId; bootAttempts: number }[]>`SELECT "plan", "bootAttempts" FROM "PlaySession" WHERE "id" = ${s.id} AND "status" = 'starting' AND "vmName" = ${s.vmName} FOR UPDATE`;
+        if (!mine) return 'over';
+        const rig = mine.bootAttempts < MAX_BOOTS ? await this.rigs.pickFree(tx, s.regionId, mine.plan) : null;
+        if (!rig) return null;
+        await this.rigs.release(tx, s.id, why);
+        await tx.$executeRaw`UPDATE "PlaySession" SET "vmName" = ${rig}, "bootAt" = GREATEST(clock_timestamp(), "startedAt"), "bootAttempts" = "bootAttempts" + 1, "failReason" = ${why.slice(0, 500)}, "updatedAt" = clock_timestamp() WHERE "id" = ${s.id}`;
+        await tx.$executeRaw`UPDATE "Rig" SET "status" = 'in_use', "sessionId" = ${s.id}, "statusAt" = clock_timestamp(), "updatedAt" = clock_timestamp() WHERE "name" = ${rig}`;
+        await this.events.add(tx, [{ type: 'session.rig_changed', userId: s.userId, regionId: s.regionId, sessionId: s.id, rigName: rig, reason: 'boot_failed', data: { from: s.vmName } }]);
+        return rig;
+      }),
+    );
+    if (!next) await this.close(s.id, 'boot_failed', why);
+    else if (next !== 'over') this.queue.changed(s.regionId);
+  }
+
+  /* ---------- while playing ---------- */
+
+  /**
+   * The player's page checks in every few seconds. `playing` = there is a picture: the first one opens the launcher,
+   * later ones keep the session alive. The answer tells the page when it's over, and why. `stream` is what their
+   * browser measured since the last time; it is noted, and nothing depends on it.
+   */
+  async seen(userId: string, id: string, playing: boolean, stream?: unknown) {
+    if (playing) {
+      const here = await this.prisma.$executeRaw`
+        UPDATE "PlaySession" SET "lastSeenAt" = clock_timestamp(), "updatedAt" = clock_timestamp()
+        WHERE "id" = ${id} AND "userId" = ${userId} AND "status" = 'running' AND "connectedAt" IS NOT NULL AND "awayNotedAt" IS NULL`;
+      if (!here && !(await this.cameBack(userId, id))) await this.firstPicture(userId, id);
+      const m = streamSample(stream);
+      if (m) await this.measured(userId, id, m).catch((e) => this.log.warn(`stream numbers of ${id}: ${(e as Error).message}`));
+    }
+    const s = await this.prisma.playSession.findUnique({ where: { id }, select: { id: true, userId: true, status: true, endReason: true, runningAt: true, endsAt: true } });
+    if (!s || s.userId !== userId) throw new NotFoundException('Session not found');
+    return { id: s.id, status: s.status, endReason: s.endReason, runningAt: s.runningAt, endsAt: s.endsAt, serverTime: new Date().toISOString() };
+  }
+
+  private measured(userId: string, id: string, m: StreamNumbers) {
+    return this.prisma.$executeRaw`
+      INSERT INTO "StreamSample" ("sessionId", "at", "seconds", "fps", "targetFps", "width", "height", "bitrateKbps", "lossPercent", "pingMs", "jitterMs", "freezes", "codec")
+      SELECT "id", clock_timestamp(), ${m.seconds}, ${m.fps}, ${m.targetFps}, ${m.width}, ${m.height}, ${m.bitrateKbps}, ${m.lossPercent}, ${m.pingMs}, ${m.jitterMs}, ${m.freezes}, ${m.codec}
+      FROM "PlaySession" WHERE "id" = ${id} AND "userId" = ${userId} AND "status" = 'running' AND "connectedAt" IS NOT NULL ON CONFLICT DO NOTHING`;
+  }
+
+  /** Pages that went silent: written down when it happens. The machine is still theirs until the grace time is over. */
+  async noteAway() {
+    await this.prisma.$transaction(async (tx) => {
+      const away = await tx.$queryRaw<(Pick<PlaySession, 'id' | 'userId' | 'regionId' | 'trialPassId' | 'vmName' | 'gameSlug'> & { lastSeenAt: Date })[]>`
+        UPDATE "PlaySession" SET "awayNotedAt" = clock_timestamp(), "updatedAt" = clock_timestamp()
+        WHERE "status" = 'running' AND "connectedAt" IS NOT NULL AND "awayNotedAt" IS NULL AND "lastSeenAt" < clock_timestamp() - ${ms(AWAY_MS)}
+        RETURNING "id", "userId", "regionId", "trialPassId", "vmName", "gameSlug", "lastSeenAt"`;
+      await this.events.add(
+        tx,
+        away.map((s) => ({ type: 'session.disconnected' as const, userId: s.userId, regionId: s.regionId, sessionId: s.id, trialPassId: s.trialPassId, rigName: s.vmName, gameSlug: s.gameSlug, data: { lastSeenAt: s.lastSeenAt.toISOString() } })),
+      );
+    });
+  }
+
+  private cameBack(userId: string, id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const [s] = await tx.$queryRaw<{ away: number; regionId: string; gameSlug: string; vmName: string | null; trialPassId: string | null }[]>`
+        UPDATE "PlaySession" s SET "lastSeenAt" = clock_timestamp(), "awayNotedAt" = NULL, "updatedAt" = clock_timestamp()
+        FROM (SELECT "id", "lastSeenAt" FROM "PlaySession" WHERE "id" = ${id} AND "userId" = ${userId} AND "status" = 'running' AND "awayNotedAt" IS NOT NULL FOR NO KEY UPDATE) was
+        WHERE s."id" = was."id" RETURNING extract(epoch FROM s."lastSeenAt" - was."lastSeenAt")::float8 AS away, s."regionId", s."gameSlug", s."vmName", s."trialPassId"`;
+      if (s) await this.events.add(tx, [{ type: 'session.reconnected', userId, regionId: s.regionId, sessionId: id, trialPassId: s.trialPassId, rigName: s.vmName, gameSlug: s.gameSlug, data: { awaySeconds: Math.round(s.away) } }]);
+      return !!s;
+    });
+  }
+
+  private async firstPicture(userId: string, id: string) {
+    const own = await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        const [r] = await tx.$queryRaw<{ regionId: string; vmName: string | null; gameSlug: string; trialPassId: string | null; seconds: number; opens: boolean }[]>`
+          UPDATE "PlaySession" s SET "connectedAt" = GREATEST(t.now, "startedAt"), "lastSeenAt" = GREATEST(t.now, "startedAt"), "updatedAt" = t.now
+          FROM (SELECT clock_timestamp()::timestamptz(3) AS now) t WHERE "id" = ${id} AND "userId" = ${userId} AND "status" = 'running' AND "connectedAt" IS NULL
+          RETURNING "regionId", "vmName", "gameSlug", "trialPassId", extract(epoch FROM "connectedAt" - "rigReadyAt")::float8 AS seconds, EXISTS (SELECT 1 FROM "GameLaunch" l WHERE l."sessionId" = s."id") AS opens`;
+        if (r) await this.events.add(tx, [{ type: 'session.connected', userId, regionId: r.regionId, sessionId: id, trialPassId: r.trialPassId, rigName: r.vmName, gameSlug: r.gameSlug, data: { connectSeconds: Math.round(r.seconds * 10) / 10 } }]);
+        return r;
+      }),
+    );
+    if (own && !own.opens) await this.startClock(id); // nothing to wait for
+  }
+
+  /**
+   * Paid time begins: the store's launcher has started the game, so the account may play it. Before that, signing in and
+   * waiting cost nothing. Called every few seconds by every API process.
+   */
+  async startClocks() {
+    const due = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT s."id" FROM "PlaySession" s JOIN "GameLaunch" l ON l."sessionId" = s."id"
+      WHERE s."status" = 'running' AND s."connectedAt" IS NOT NULL AND s."runningAt" IS NULL AND l."state" = 'running' AND l."ownedAt" IS NOT NULL AND l."brokenAt" IS NULL`;
+    for (const s of due) await this.startClock(s.id).catch((e) => this.log.error(`starting the clock of ${s.id}: ${(e as Error).message}`));
+  }
+
+  private async startClock(id: string) {
+    const s = await this.prisma.playSession.findUnique({ where: { id }, include: { trialPass: { select: { minutes: true } }, game: { select: { title: true } } } });
+    if (!s || s.status !== 'running' || s.runningAt || !s.connectedAt) return;
+    const seconds = s.trialPass ? s.trialPass.minutes * 60 : Math.min((await this.usage.usage(s.userId, s.plan)).remainingSeconds, this.t.longest / 1000);
+    const started = await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        const [r] = await tx.$queryRaw<{ endsAt: Date; connect: number; unpaid: number }[]>`
+          UPDATE "PlaySession" SET "runningAt" = GREATEST(t.now, "connectedAt"), "endsAt" = GREATEST(t.now, "connectedAt") + ${ms(seconds * 1000)}, "updatedAt" = t.now
+          FROM (SELECT clock_timestamp()::timestamptz(3) AS now) t WHERE "id" = ${id} AND "status" = 'running' AND "connectedAt" IS NOT NULL AND "runningAt" IS NULL
+          RETURNING "endsAt", extract(epoch FROM "connectedAt" - "rigReadyAt")::float8 AS connect, extract(epoch FROM "runningAt" - "connectedAt")::float8 AS unpaid`;
+        if (r) await this.events.add(tx, [{ type: 'session.playing', userId: s.userId, regionId: s.regionId, sessionId: id, trialPassId: s.trialPassId, rigName: s.vmName, gameSlug: s.gameSlug, data: { game: s.gameSlug, title: s.game.title, connectSeconds: Math.round(r.connect * 10) / 10, unpaidSeconds: Math.round(r.unpaid), until: r.endsAt.toISOString() } }]);
+        return !!r;
+      }),
+    );
+    if (!started) return;
+    this.usage.notify(s.userId);
+    this.queue.changed(s.regionId);
+  }
+
+  /**
+   * Sessions whose time has come: trial or hours used up, too long, player gone, never a picture, or stuck starting. Also when
+   * the game was closed, the store never started it, or the lock on the machine is broken or can't be checked any more.
+   */
+  async endDue() {
+    const due = await this.prisma.$queryRaw<(Pick<PlaySession, 'id' | 'userId' | 'plan' | 'regionId' | 'trialPassId' | 'endsAt'> & { why: 'boot_failed' | 'never_connected' | 'seat_broken' | 'seat_silent' | 'game_closed' | 'store_closed' | 'not_owned' | 'not_verified' | 'disconnected' | 'time' | null; tooLong: boolean; broken: string | null })[]>`
+      SELECT * FROM (SELECT s."id", s."userId", s."plan", s."regionId", s."trialPassId", s."endsAt", l."brokenWhy" AS broken,
+        COALESCE(s."runningAt" <= now.t - ${ms(this.t.longest)}, false) AS "tooLong",
+        CASE
+          WHEN s."status" = 'starting' THEN CASE WHEN s."bootAt" <= now.t - ${ms(2 * this.t.boot)} THEN 'boot_failed' END
+          WHEN s."connectedAt" IS NULL THEN CASE WHEN s."rigReadyAt" <= now.t - ${ms(this.t.connect)} THEN 'never_connected' END
+          WHEN l."brokenAt" IS NOT NULL THEN 'seat_broken'
+          WHEN l."state" = 'closed' THEN CASE WHEN l."reason" IN ('store_closed', 'signed_out') THEN 'store_closed' ELSE 'game_closed' END
+          WHEN s."runningAt" IS NULL AND l."state" = 'failed' AND l."reason" = 'not_owned' THEN 'not_owned'
+          WHEN s."endsAt" <= now.t THEN 'time'
+          WHEN COALESCE(s."lastSeenAt", s."connectedAt") <= now.t - CASE WHEN s."runningAt" IS NULL AND l."sessionId" IS NOT NULL THEN ${ms(this.t.graceSignIn)} ELSE ${ms(this.t.grace)} END THEN 'disconnected'
+          WHEN s."runningAt" IS NULL AND (s."connectedAt" <= now.t - ${ms(this.t.unpaid)} OR (l."state" = 'failed' AND l."reportedAt" <= now.t - ${ms(this.t.giveUp)})) THEN 'not_verified'
+          WHEN s."runningAt" IS NOT NULL AND l."state" = 'running' AND l."reportedAt" <= now.t - ${ms(this.t.silent)} THEN 'seat_silent'
+        END AS why
+        FROM (SELECT clock_timestamp() AS t) now, "PlaySession" s LEFT JOIN "GameLaunch" l ON l."sessionId" = s."id"
+        WHERE s."status" IN ('starting', 'running')) x WHERE x."why" IS NOT NULL`;
+    for (const s of due) {
+      try {
+        if (s.why !== 'time') await this.close(s.id, s.why!, s.why === 'boot_failed' ? 'nobody finished starting it' : s.why === 'seat_broken' ? `the lock was broken: ${s.broken}` : undefined);
+        else if (s.trialPassId) await this.close(s.id, 'trial_over');
+        else if (s.tooLong) await this.close(s.id, 'max_length');
+        else await this.outOfHours(s);
+      } catch (e) {
+        this.log.error(`ending ${s.id}: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** Sessions whose machine went down under them. */
+  async endLost() {
+    for (const id of await this.rigs.lost()) await this.close(id, 'rig_lost', 'the machine went down');
+  }
+
+  /** The hours should be used up now. Check again: a new month may have begun, or the plan may have changed. */
+  private async outOfHours(s: Pick<PlaySession, 'id' | 'userId' | 'plan' | 'regionId' | 'endsAt'>) {
+    const { remainingSeconds } = await this.usage.usage(s.userId, s.plan);
+    if (remainingSeconds <= 0) return this.close(s.id, 'quota');
+    await this.prisma.$transaction(async (tx) => {
+      const [r] = await tx.$queryRaw<{ endsAt: Date }[]>`
+        UPDATE "PlaySession" SET "endsAt" = LEAST(clock_timestamp() + ${ms(remainingSeconds * 1000)}, "runningAt" + ${ms(this.t.longest)}), "updatedAt" = clock_timestamp()
+        WHERE "id" = ${s.id} AND "status" = 'running' AND "endsAt" = ${s.endsAt} RETURNING "endsAt"`;
+      if (r) await this.events.add(tx, [{ type: 'session.extended', userId: s.userId, regionId: s.regionId, sessionId: s.id, data: { until: r.endsAt.toISOString() } }]);
+    });
+  }
+
+  /* ---------- the end ---------- */
+
+  async end(userId: string, id: string, reason: 'user' | 'game_not_started' = 'user') {
+    const s = await this.prisma.playSession.findUnique({ where: { id }, select: { userId: true } });
+    if (!s || s.userId !== userId) throw new NotFoundException('Session not found');
+    await this.close(id, reason);
+    const ended = await this.prisma.playSession.findUniqueOrThrow({ where: { id } });
+    return { ...withMessage(ended), minutes: ended.playedUntil ? Math.max(1, Math.round((ended.playedUntil.getTime() - ended.runningAt!.getTime()) / 60_000)) : 0 };
+  }
+
+  /** End a session once: state, hours, machine, trial pass and the log, together. False = it was over already. */
+  private async close(id: string, reason: EndReason, error?: string): Promise<boolean> {
+    // our side failed and nothing was played: that isn't a session the player had
+    const failed = reason === 'boot_failed' || reason === 'never_connected';
+    const s = await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        const [row] = await tx.$queryRaw<{ userId: string; regionId: string; gameSlug: string; plan: PlanId; vmName: string | null; queueEntryId: string | null; trialPassId: string | null; startedAt: Date; runningAt: Date | null; endedAt: Date; seconds: number | null }[]>`
+          UPDATE "PlaySession" s SET "status" = ${failed ? 'failed' : 'ended'}::"SessionStatus", "endReason" = ${reason}, "failReason" = COALESCE(${error?.slice(0, 500) ?? null}, "failReason"), "updatedAt" = t.now,
+            "endedAt" = GREATEST(t.now, "startedAt", "runningAt"),
+            "playedUntil" = CASE WHEN "runningAt" IS NOT NULL THEN
+              GREATEST("runningAt", LEAST(CASE WHEN ${reason === 'disconnected'}::boolean OR "lastSeenAt" < t.now - ${ms(AWAY_MS)} THEN "lastSeenAt" ELSE t.now END, "endsAt")) END
+          FROM (SELECT clock_timestamp()::timestamptz(3) AS now) t
+          WHERE s."id" = ${id} AND s."status" IN ('starting', 'running')
+          RETURNING s."userId", s."regionId", s."gameSlug", s."plan", s."vmName", s."queueEntryId", s."trialPassId", s."startedAt", s."runningAt", s."endedAt", extract(epoch FROM s."playedUntil" - s."runningAt")::float8 AS seconds`;
+        if (!row) return null;
+        const rigName = await this.rigs.release(tx, id, reason === 'boot_failed' ? (error ?? 'failed to start') : undefined);
+        const about = { userId: row.userId, regionId: row.regionId, queueEntryId: row.queueEntryId, sessionId: id, trialPassId: row.trialPassId, rigName, gameSlug: row.gameSlug };
+        const played = row.seconds === null ? 0 : Math.round(row.seconds);
+        const title = (await tx.game.findUnique({ where: { slug: row.gameSlug }, select: { title: true } }))?.title ?? null;
+        const left = await this.leftAfter(tx, row, played);
+        if (left !== null) await tx.$executeRaw`UPDATE "PlaySession" SET "secondsLeft" = ${left} WHERE "id" = ${id}`;
+        const events: NewActivity[] = [{ type: failed ? 'session.failed' : 'session.ended', ...about, reason, data: { game: row.gameSlug, title, plan: row.plan, vm: row.vmName, startedAt: row.startedAt.toISOString(), playedFrom: row.runningAt?.toISOString() ?? null, endedAt: row.endedAt.toISOString(), playedSeconds: played, remainingSeconds: left, trial: !!row.trialPassId } }];
+        if (row.trialPassId) {
+          // used once it was played; otherwise the player still has what they paid for
+          if (row.seconds !== null) await this.trial.used(tx, row.trialPassId, played, row.endedAt);
+          else await this.trial.giveBack(tx, row.trialPassId);
+          events.push({ type: row.seconds !== null ? 'trial.used' : 'trial.returned', ...about, reason, data: { seconds: played } });
+        }
+        await this.events.add(tx, events);
+        return row;
+      }),
+    );
+    if (!s) return false;
+    this.log.log(`session ${id} over: ${reason}${s.seconds === null ? ', not played' : `, ${Math.round(s.seconds)} s played`}`);
+    this.metrics.sessionsEnded.inc({ reason });
+    this.usage.notify(s.userId);
+    this.queue.changed(s.regionId, true);
+    return true;
+  }
+
+  /** What the player has left: of the trial's minutes, or of the month's hours on the plan they have now. Null = no plan any more. */
+  private async leftAfter(tx: Tx, s: { userId: string; trialPassId: string | null; endedAt: Date }, played: number) {
+    if (s.trialPassId) {
+      const pass = await tx.trialPass.findUniqueOrThrow({ where: { id: s.trialPassId }, select: { minutes: true } });
+      return Math.max(0, pass.minutes * 60 - played);
+    }
+    const plan = activePlan(await tx.subscription.findUnique({ where: { userId: s.userId } }));
+    return plan && Math.max(0, PLANS[plan].hoursPerMonth * 3600 - (await usedInMonth(tx, s.userId, s.endedAt)));
+  }
+
+  /* ---------- reading ---------- */
+
+  /** Session state; while running, includes a fresh short-lived pass for the machine. */
   async get(userId: string, id: string) {
     const s = await this.prisma.playSession.findUnique({ where: { id }, include: { game: { select: { slug: true, title: true, backdrop: true } }, region: true } });
     if (!s || s.userId !== userId) throw new NotFoundException('Session not found');
@@ -285,57 +458,28 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             url: s.streamUrl,
             // shared signaling server — always available
             signalingUrl: this.tokens.signalingUrl({ ip: s.vmIp ?? '', vm: s.vmName ?? 'local', region: s.regionId }),
-            token: this.tokens.issue({ sid: s.id, uid: userId, vm: s.vmName ?? 'local', res: s.resolution ?? PLANS[s.plan].maxResolution, fps: s.fps ?? PLANS[s.plan].maxFps }),
+            // the plan's limits, not the starting picture: the player may switch up to them while playing
+            token: this.tokens.issue({ sid: s.id, uid: userId, vm: s.vmName ?? 'local', res: PLANS[s.plan].maxResolution, fps: PLANS[s.plan].maxFps }),
           }
         : null;
-    return { ...s, stream };
+    return { ...withMessage(s), pictureLocked: !choosesPicture(s.plan), stream, launch: await this.launches.view(id), serverTime: new Date().toISOString() };
   }
 
-  async end(userId: string, id: string, reason: 'user' | 'quota' | 'max_length' | 'trial_over' = 'user') {
-    const session = await this.prisma.playSession.findUnique({ where: { id } });
-    if (!session || session.userId !== userId) throw new NotFoundException('Session not found');
-    if (session.status === 'ended' || session.status === 'failed') return session;
-
-    const endedAt = new Date();
-    const minutes = Math.max(1, Math.round((endedAt.getTime() - (session.runningAt ?? session.startedAt).getTime()) / 60_000));
-    // conditional so two concurrent "end" calls don't both count playtime
-    const r = await this.prisma.playSession.updateMany({ where: { id, status: { in: ['starting', 'running'] } }, data: { status: 'ended', endedAt, endReason: reason } });
-    const ended = await this.prisma.playSession.findUniqueOrThrow({ where: { id } });
-    if (!r.count) return ended;
-    clearTimeout(this.trialTimers.get(id));
-    this.trialTimers.delete(id);
-    // the trial pass is spent once its session ends — whether the time ran out or the player left early
-    if (session.trialPassId) {
-      const played = session.runningAt ? Math.min(TRIAL.minutes * 60, Math.round((endedAt.getTime() - session.runningAt.getTime()) / 1000)) : 0;
-      await this.trial.finish(session.trialPassId, played).catch((e) => this.log.error(`trial finish ${session.trialPassId}: ${(e as Error).message}`));
-    }
-    this.usage.notify(userId);
-    // a session that ran across midnight on the 1st also closes out last month's stored total
-    if (session.runningAt && monthWindow(session.runningAt).start.getTime() !== monthWindow(endedAt).start.getTime()) {
-      await this.usage.record(userId, session.runningAt).catch(() => null);
-    }
-    if (session.vmName) await this.pool.release(session.vmName).catch((e) => this.log.error(`release ${session.vmName} failed: ${(e as Error).message}`));
-    if (session.status === 'starting') {
-      await this.advance(session.regionId);
-      return { ...ended, minutes: 0 };
-    }
-
-    await this.prisma.libraryItem.upsert({
-      where: { userId_gameSlug: { userId, gameSlug: session.gameSlug } },
-      create: { userId, gameSlug: session.gameSlug, lastPlayed: endedAt, playtimeMinutes: minutes },
-      update: { lastPlayed: endedAt, playtimeMinutes: { increment: minutes } },
-    });
-    await this.stats.recordSession(userId, session.gameSlug, minutes);
-    await this.advance(session.regionId);
-    return { ...ended, minutes };
-  }
-
-  history(userId: string) {
-    return this.prisma.playSession.findMany({ where: { userId }, include: { game: { select: { slug: true, title: true, poster: true } }, region: true }, orderBy: { startedAt: 'desc' }, take: 50 });
+  async history(userId: string) {
+    const rows = await this.prisma.playSession.findMany({ where: { userId }, include: { game: { select: { slug: true, title: true, poster: true } }, region: true }, orderBy: { startedAt: 'desc' }, take: 50 });
+    return rows.map(withMessage);
   }
 
   /** "Recently played" for the right panel. */
   recent(userId: string) {
-    return this.prisma.libraryItem.findMany({ where: { userId, lastPlayed: { not: null } }, include: { game: true }, orderBy: { lastPlayed: 'desc' }, take: 10 });
+    return this.prisma.libraryItem.findMany({ where: { userId, lastPlayed: { not: null } }, include: { game: publicGame }, orderBy: { lastPlayed: 'desc' }, take: 10 });
   }
 }
+
+/** The turn was used, given up or has run out. */
+class TurnGone extends Error {}
+/** The trial pass can't be used (any more). */
+class PassGone extends Error {}
+
+/** Players get a plain sentence; the technical reason stays with us. */
+const withMessage = <T extends { status: string; endReason: string | null; failReason: string | null }>(s: T) => ({ ...s, failReason: s.status === 'failed' ? failMessage(s.endReason) : null });

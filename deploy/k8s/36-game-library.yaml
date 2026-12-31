@@ -1,0 +1,24 @@
+# The one game library, 20 TB on NVMesh (volume "game-library", RAID-10). This claim can write, and is only for the PC on
+# which games are installed and updated. Players' PCs get the same disk read-only, never through this claim.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: game-library-build
+  labels: { app.kubernetes.io/part-of: nimbuz, nimbuz.com/purpose: game-library }
+spec:
+  accessModes: [ReadWriteOnce]
+  capacity: { storage: 18626Gi }
+  claimRef: { apiVersion: v1, kind: PersistentVolumeClaim, name: game-library-build, namespace: gaming }
+  csi:
+    driver: nvmesh-csi.excelero.com
+    volumeAttributes: { volume_name: game-library, volume_uuid: 466885c0-0224-11f2-a9a8-0528bd455567, zone: single-zone-cluster }
+    volumeHandle: "single-zone-cluster:game-library:466885c0-0224-11f2-a9a8-0528bd455567:gaming"
+  nodeAffinity: { required: { nodeSelectorTerms: [{ matchExpressions: [{ key: nvmesh-csi.excelero.com/zone, operator: In, values: [single-zone-cluster] }] }] } }
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Block
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: game-library-build, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz, nimbuz.com/purpose: game-library } }
+spec: { accessModes: [ReadWriteOnce], volumeMode: Block, storageClassName: "", volumeName: game-library-build, resources: { requests: { storage: 18626Gi } } }

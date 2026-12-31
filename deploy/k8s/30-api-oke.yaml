@@ -22,6 +22,7 @@ metadata:
   name: nimbus-api
   namespace: nimbus
 spec:
+  # more than one needs Redis (UPSTASH_REDIS_REST_*): two streams on one internet line may reach different pods
   replicas: 2
   selector: { matchLabels: { app: nimbus-api } }
   template:
@@ -50,7 +51,8 @@ spec:
                 "RAZORPAY_KEY_ID":"ocid1.vaultsecret…","RAZORPAY_KEY_SECRET":"ocid1.vaultsecret…",
                 "RAZORPAY_WEBHOOK_SECRET":"ocid1.vaultsecret…","STREAM_TOKEN_SECRET":"ocid1.vaultsecret…",
                 "INVENTORY_SECRET":"ocid1.vaultsecret…","TURNSTILE_SECRET_KEY":"ocid1.vaultsecret…",
-                "KAFKA_SASL_PASSWORD":"ocid1.vaultsecret…","METRICS_TOKEN":"ocid1.vaultsecret…","K8S_TOKEN":"ocid1.vaultsecret…"}
+                "KAFKA_SASL_PASSWORD":"ocid1.vaultsecret…","METRICS_TOKEN":"ocid1.vaultsecret…","K8S_TOKEN":"ocid1.vaultsecret…",
+                "UPSTASH_REDIS_REST_URL":"ocid1.vaultsecret…","UPSTASH_REDIS_REST_TOKEN":"ocid1.vaultsecret…"}
             - { name: CORS_ORIGINS, value: https://playnimbuz.com }
             - { name: SITE_URL, value: https://playnimbuz.com }
           readinessProbe: { httpGet: { path: /health, port: 4000 }, periodSeconds: 10 }

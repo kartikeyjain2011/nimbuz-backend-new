@@ -1,0 +1,110 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Gauge, type Registry } from 'prom-client';
+import { PrismaService } from '../prisma/prisma.service';
+
+type Row = Record<string, string | number | null>;
+type Labels = Record<string, string>;
+
+const SESSION = ['session_id', 'game', 'region', 'vm'] as const;
+/** A session that is over stays this long, so its final numbers are scraped a few times. After that Prometheus has them. */
+const AFTERWARDS = '5 minutes';
+
+/** Per session: [metric, column, what it is]. A number nobody measured is not exported; it isn't zero. */
+const SESSION_NUMBERS = [
+  ['nimbus_play_queue_wait_seconds', 'queue', 'From joining the line to getting a machine'],
+  ['nimbus_play_boot_seconds', 'boot', 'The machine: from start to ready (0 for one that is always on)'],
+  ['nimbus_play_connect_seconds', 'connect', 'From the machine being ready to the first picture on the screen'],
+  ['nimbus_play_duration_seconds', 'played', "Time played, from the first picture to when the player was last there"],
+  ['nimbus_play_started_timestamp_seconds', 'started', 'When the session was started (unix time)'],
+  ['nimbus_play_ended_timestamp_seconds', 'ended', 'When the session ended (unix time)'],
+  ['nimbus_play_ends_timestamp_seconds', 'ends', 'When it will end by itself: hours or trial minutes used up, or the longest session (unix time)'],
+  ['nimbus_play_remaining_seconds', 'remaining', 'Until it ends by itself; once it is over, what the player has left of the month or the trial'],
+  ['nimbus_play_target_fps', 'target_fps', 'Frame rate the machine is sending at'],
+  ['nimbus_play_fps', 'fps', "Frames per second that arrived on the player's screen in the last interval"],
+  ['nimbus_play_bitrate_kbps', 'kbps', "Bitrate that arrived in the player's browser"],
+  ['nimbus_play_loss_percent', 'loss', "Packets lost on the way to the player's browser"],
+  ['nimbus_play_ping_ms', 'ping', "Round trip between the player's browser and the machine"],
+  ['nimbus_play_jitter_ms', 'jitter', 'Jitter in the browser'],
+  ['nimbus_play_width_pixels', 'width', 'Width of the picture that arrived'],
+  ['nimbus_play_height_pixels', 'height', 'Height of the picture that arrived'],
+  ['nimbus_play_cpu_percent', 'cpu', 'Processor use of the machine (whole machine)'],
+  ['nimbus_play_memory_percent', 'memory', 'Memory use of the machine'],
+  ['nimbus_play_gpu_percent', 'gpu', 'Graphics card use'],
+  ['nimbus_play_encoder_percent', 'encoder', 'Use of the video encoder on the graphics card'],
+  ['nimbus_play_gpu_memory_mib', 'gpu_mem', 'Graphics memory in use'],
+  ['nimbus_play_gpu_temperature_celsius', 'gpu_temp', 'Graphics card temperature, where the machine can read it'],
+  ['nimbus_play_cpu_temperature_celsius', 'cpu_temp', 'Processor temperature, where the machine can read it'],
+] as const;
+
+/**
+ * What is being played and waited for right now, one set of series per session. Read from the database when /metrics is
+ * scraped, so every API process answers the same: use max by (session_id) in Grafana, not sum. Past sessions are in
+ * "SessionReport"; only what is live is exported, so the number of series follows the players and not the history.
+ */
+@Injectable()
+export class PlaySessionMetrics {
+  private readonly log = new Logger(PlaySessionMetrics.name);
+  private pending: Promise<void> | null = null;
+  private readonly info: Gauge;
+  private readonly numbers: Gauge[];
+  private readonly waiting: Gauge;
+  private readonly today: Gauge;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    registry: Registry,
+  ) {
+    const registers = [registry];
+    this.info = new Gauge({ name: 'nimbus_play_session_info', help: 'Always 1. What the session is: join it to the numbers by session_id', labelNames: [...SESSION, 'title', 'plan', 'status', 'launcher', 'resolution', 'codec', 'end_reason'], registers });
+    this.numbers = SESSION_NUMBERS.map(([name, , help]) => new Gauge({ name, help, labelNames: SESSION, registers }));
+    this.waiting = new Gauge({ name: 'nimbus_queue_wait_seconds', help: 'Players in line now: how long they have been waiting, or had waited when their turn came', labelNames: ['queue_id', 'region', 'plan', 'game', 'status'], registers });
+    this.today = new Gauge({ name: 'nimbus_events_today', help: 'Entries in the activity log since midnight in India, by type (exact; nimbus_events_total is for rates)', labelNames: ['type'], registers });
+  }
+
+  /** Refresh before a scrape. A slow database must not hold /metrics up for longer than 2 s: the last numbers are sent then. */
+  refresh(): Promise<void> {
+    this.pending ??= this.load()
+      .catch((e: Error) => this.log.warn(`numbers of the last scrape are kept: ${e.message.split('\n').at(-1)}`))
+      .finally(() => (this.pending = null));
+    return Promise.race([this.pending, new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref())]);
+  }
+
+  private async load() {
+    const [sessions, waiting, today] = await Promise.all([
+      this.prisma.$queryRawUnsafe<Row[]>(`
+        SELECT s."id" AS session_id, s."gameSlug" AS game, s."regionId" AS region, COALESCE(s."vmName", '') AS vm,
+          g."title", s."plan"::text, s."status"::text, COALESCE(s."launcher", g."launcher", '') AS launcher, COALESCE(s."endReason", '') AS end_reason,
+          CASE WHEN v."width" IS NULL THEN '' ELSE v."width" || 'x' || v."height" END AS resolution, COALESCE(v."codec", '') AS codec,
+          extract(epoch FROM q."readyAt" - q."createdAt")::float8 AS queue,
+          extract(epoch FROM s."rigReadyAt" - s."startedAt")::float8 AS boot,
+          extract(epoch FROM COALESCE(s."connectedAt", s."runningAt") - s."rigReadyAt")::float8 AS connect,
+          extract(epoch FROM COALESCE(s."playedUntil", s."lastSeenAt") - s."runningAt")::float8 AS played,
+          extract(epoch FROM s."startedAt")::float8 AS started, extract(epoch FROM s."endedAt")::float8 AS ended,
+          CASE WHEN s."endedAt" IS NULL THEN extract(epoch FROM s."endsAt")::float8 END AS ends,
+          CASE WHEN s."endedAt" IS NULL THEN GREATEST(0, extract(epoch FROM s."endsAt" - now()))::float8 ELSE s."secondsLeft" END AS remaining,
+          COALESCE(v."targetFps", s."fps") AS target_fps, v."fps", v."bitrateKbps" AS kbps, v."lossPercent" AS loss, v."pingMs" AS ping, v."jitterMs" AS jitter, v."width", v."height",
+          h."cpuPercent" AS cpu, h."memoryPercent" AS memory, h."gpuPercent" AS gpu, h."encoderPercent" AS encoder, h."gpuMemMiB" AS gpu_mem, h."gpuTempC" AS gpu_temp, h."cpuTempC" AS cpu_temp
+        FROM "PlaySession" s
+        JOIN "Game" g ON g."slug" = s."gameSlug"
+        LEFT JOIN "QueueEntry" q ON q."id" = s."queueEntryId"
+        LEFT JOIN LATERAL (SELECT * FROM "StreamSample" x WHERE x."sessionId" = s."id" AND x."at" > now() - interval '1 minute' ORDER BY x."at" DESC LIMIT 1) v ON true
+        LEFT JOIN LATERAL (SELECT * FROM "HostSample" x WHERE x."sessionId" = s."id" AND x."at" > now() - interval '1 minute' ORDER BY x."at" DESC LIMIT 1) h ON true
+        WHERE s."status" IN ('starting', 'running') OR s."endedAt" > now() - interval '${AFTERWARDS}'
+        ORDER BY s."startedAt" DESC LIMIT 500`),
+      this.prisma.$queryRaw<Row[]>`
+        SELECT "id" AS queue_id, "regionId" AS region, "plan"::text, "gameSlug" AS game, "status"::text, extract(epoch FROM COALESCE("readyAt", now()) - "createdAt")::float8 AS seconds
+        FROM "QueueEntry" WHERE "status" IN ('waiting', 'ready') ORDER BY "createdAt" LIMIT 500`,
+      this.prisma.$queryRaw<{ type: string; n: number }[]>`
+        SELECT "type", count(*)::int AS n FROM "PlayEvent" WHERE "at" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' GROUP BY "type"`,
+    ]);
+
+    for (const g of [this.info, this.waiting, this.today, ...this.numbers]) g.reset();
+    const labels = (row: Row, names: readonly string[]) => Object.fromEntries(names.map((n) => [n, String(row[n] ?? '')])) as Labels;
+    for (const s of sessions) {
+      this.info.set(labels(s, [...SESSION, 'title', 'plan', 'status', 'launcher', 'resolution', 'codec', 'end_reason']), 1);
+      SESSION_NUMBERS.forEach(([, column], i) => s[column] !== null && this.numbers[i].set(labels(s, SESSION), Number(s[column])));
+    }
+    for (const q of waiting) this.waiting.set(labels(q, ['queue_id', 'region', 'plan', 'game', 'status']), Number(q.seconds));
+    for (const t of today) this.today.set({ type: t.type }, t.n);
+  }
+}

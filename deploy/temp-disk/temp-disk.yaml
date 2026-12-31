@@ -1,0 +1,55 @@
+# The service that empties the temporary disks of a player's PC at every start. Installed by install.sh, which also makes
+# the certificate and the two ConfigMaps: webhook.py (here) and on_define_domain.py (in "gaming", for the PCs themselves).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nimbuz-system
+  labels: { app.kubernetes.io/part-of: nimbuz }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temp-disk
+  namespace: nimbuz-system
+  labels: { app: temp-disk, app.kubernetes.io/part-of: nimbuz }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: temp-disk } }
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  template:
+    metadata:
+      labels: { app: temp-disk, app.kubernetes.io/part-of: nimbuz }
+    spec:
+      automountServiceAccountToken: false
+      priorityClassName: system-cluster-critical
+      nodeSelector: { nimbusplay.com/kubevirt-infra: "true" }
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, matchLabelKeys: [pod-template-hash], labelSelector: { matchLabels: { app: temp-disk } } }
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: temp-disk
+          image: docker.io/library/python:3.12-alpine
+          command: [python3, -u, /app/webhook.py]
+          ports: [{ name: https, containerPort: 8443 }]
+          readinessProbe: { httpGet: { path: /healthz, port: https, scheme: HTTPS }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: https, scheme: HTTPS }, periodSeconds: 20, failureThreshold: 3 }
+          resources: { requests: { cpu: 20m, memory: 40Mi }, limits: { memory: 128Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: app, mountPath: /app, readOnly: true }
+            - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+        - { name: app, configMap: { name: temp-disk } }
+        - { name: tls, secret: { secretName: temp-disk-tls, defaultMode: 0440 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: temp-disk, namespace: nimbuz-system }
+spec: { minAvailable: 1, selector: { matchLabels: { app: temp-disk } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: temp-disk, namespace: nimbuz-system, labels: { app: temp-disk } }
+spec:
+  selector: { app: temp-disk }
+  ports: [{ name: https, port: 443, targetPort: https }]

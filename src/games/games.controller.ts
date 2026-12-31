@@ -12,7 +12,9 @@ class ListQuery {
   @IsOptional() @IsBooleanString() featured?: string;
   /** true = only games installed on the NVMesh game library */
   @IsOptional() @IsBooleanString() installed?: string;
-  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) take?: number;
+  /** true = everything on our disks, also games that can't be started yet (`problem` says why) */
+  @IsOptional() @IsBooleanString() library?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(500) take?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) skip?: number;
 }
 
@@ -31,7 +33,7 @@ export class GamesController {
   list(@Query() q: ListQuery) {
     const bool = (v?: string) => (v === undefined ? undefined : v === 'true');
     const { search, genre, take, skip } = q;
-    return this.games.list({ search, genre, take, skip, featured: bool(q.featured), installed: bool(q.installed) });
+    return this.games.list({ search, genre, take, skip, featured: bool(q.featured), installed: bool(q.installed), library: bool(q.library) });
   }
 
   @Public()
@@ -44,7 +46,7 @@ export class GamesController {
   @Public()
   @Get(':slug')
   get(@Param('slug') slug: string) {
-    return this.games.get(slug);
+    return this.games.view(slug);
   }
 
   @Public()

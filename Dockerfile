@@ -1,5 +1,7 @@
 FROM node:22-alpine AS build
 WORKDIR /app
+# prisma generate loads prisma.config.ts. Never pass live credentials into the build.
+ENV DATABASE_URL=postgresql://localhost:5432/build_only
 COPY package*.json prisma.config.ts ./
 COPY prisma ./prisma
 RUN npm ci
@@ -19,5 +21,5 @@ COPY deploy/agent ./deploy/agent
 USER node
 EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD wget -qO- http://127.0.0.1:4000/health || exit 1
-# apply pending migrations, then serve
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/main.js"]
+# Schema changes run once in a separate, reviewed release step, never in API replicas.
+CMD ["node", "dist/main.js"]

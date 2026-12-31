@@ -3,20 +3,21 @@ import { join } from 'node:path';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Client, type ConnectConfig } from 'ssh2';
-import { InventoryService, type InventoryReportBody } from './inventory.service';
+import { InventoryService } from './inventory.service';
 
 /** One rig to scan. Set INVENTORY_PULL_TARGETS as JSON, e.g. [{"host":"10.0.0.12","username":"nimbus","password":"…"}]. */
 type Target = { host: string; port?: number; username: string; password?: string; privateKeyPath?: string; name?: string };
 
 export type PullResult = { host: string; ok: boolean; games?: number; matched?: number; created?: number; removed?: number; error?: string; at: string };
 
-const REMOTE_SCRIPT = 'C:/Nimbus/report-inventory.ps1';
+const SCRIPT = 'nimbuz-library.ps1';
+const REMOTE_SCRIPT = `C:/Nimbus/${SCRIPT}`;
 
 /**
  * Background game-inventory fetch: on a timer the backend SSHes into each rig (Windows OpenSSH), uploads the
- * scanner script, runs it in dry-run mode (it only lists the Steam / Epic / GOG games on the NVMesh NIMBUSGAME
- * disk) and stores the result — the website only ever reads that stored list.
- * The VM can also push the same report itself (report-inventory.ps1 -Install); both end up in InventoryService.ingest.
+ * scanner script, lets it read the launchers' records of the games on the NVMesh NIMBUSGAME disk and stores the
+ * result — the website only ever reads that stored list.
+ * The VM can also push the same report itself (nimbuz-library.ps1 -Action Install); both end up in InventoryService.ingest.
  */
 @Injectable()
 export class InventoryPullerService implements OnModuleInit, OnModuleDestroy {
@@ -73,16 +74,16 @@ export class InventoryPullerService implements OnModuleInit, OnModuleDestroy {
   private async pull(t: Target): Promise<PullResult> {
     const at = new Date().toISOString();
     try {
-      const script = await readFile(join(process.cwd(), 'deploy/agent/report-inventory.ps1'), 'utf8');
+      const script = await readFile(join(process.cwd(), 'deploy/agent', SCRIPT), 'utf8');
       const out = await this.runRemote(t, script);
-      // the dry run prints log lines, then the JSON report as its last line
+      // the report is the last line that starts like JSON
       const json = out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{'));
       if (!json) throw new Error(`no report in output: ${out.slice(-300)}`);
-      const body = JSON.parse(json) as InventoryReportBody;
+      const body = JSON.parse(json) as { vm?: string };
       if (t.name) body.vm = t.name;
       const r = await this.inventory.ingest(body);
-      this.log.log(`inventory ${t.host}: ${r.received} games (${r.matched} matched, ${r.created} new, ${r.removed} removed)`);
-      return { host: t.host, ok: true, games: r.received, matched: r.matched, created: r.created, removed: r.removed, at };
+      this.log.log(`inventory ${t.host}: ${r.received} games (${r.matched} matched, ${r.created} new, ${r.missing} gone, ${r.status})`);
+      return { host: t.host, ok: true, games: r.received, matched: r.matched, created: r.created, removed: r.missing, at };
     } catch (e) {
       this.log.warn(`inventory ${t.host} failed: ${(e as Error).message}`);
       return { host: t.host, ok: false, error: (e as Error).message, at };
@@ -113,7 +114,7 @@ export class InventoryPullerService implements OnModuleInit, OnModuleDestroy {
             sftp.mkdir('C:/Nimbus', () => {
               sftp.writeFile(REMOTE_SCRIPT, script, (werr) => {
                 if (werr) return fail(werr);
-                conn.exec(`powershell -NoProfile -ExecutionPolicy Bypass -File "${REMOTE_SCRIPT}" -DryRun`, (xerr, stream) => {
+                conn.exec(`powershell -NoProfile -ExecutionPolicy Bypass -File "${REMOTE_SCRIPT}" -Action Scan`, (xerr, stream) => {
                   if (xerr) return fail(xerr);
                   let stdout = '';
                   let stderr = '';

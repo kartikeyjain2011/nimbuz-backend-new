@@ -31,6 +31,21 @@ describe('StreamTokenService', () => {
     expect(tokens.directUrl({ vm: 'vm1', region: 'mumbai', ip: '10.0.0.5', publicIp: '1.2.3.4' })).toBe('wss://ip-1-2-3-4.stream.playnimbuz.com:8443/ws');
     expect(tokens.directUrl({ vm: 'vm1', region: 'mumbai', ip: '10.0.0.5' })).toBeNull();
   });
+
+  it('gives every PC a secret of its own', () => {
+    const own = new StreamTokenService(config({ STREAM_TOKEN_SECRET: secret, STREAM_PASS_PER_PC: 'true' }));
+    const about = { sid: 's1', uid: 'u1', vm: 'pc-1', res: '1080p', fps: 60 };
+    const pass = own.issue(about);
+    expect(own.verify(pass)).toMatchObject(about);
+    const [body, sig] = pass.split('.');
+    // what the PC itself computes, with the secret it was given
+    expect(createHmac('sha256', own.ownSecret('pc-1')!).update(body).digest('base64url')).toBe(sig);
+    expect(own.ownSecret('pc-1')).not.toBe(own.ownSecret('pc-2'));
+    // a PC can't make a pass for another one
+    const other = Buffer.from(JSON.stringify({ ...about, vm: 'pc-2', exp: 9e9 })).toString('base64url');
+    expect(own.verify(`${other}.${createHmac('sha256', own.ownSecret('pc-1')!).update(other).digest('base64url')}`)).toBeNull();
+    expect(tokens.ownSecret('pc-1')).toBeNull();
+  });
 });
 
 describe('InventoryService.verify', () => {

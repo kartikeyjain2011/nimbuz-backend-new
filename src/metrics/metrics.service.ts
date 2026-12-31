@@ -19,6 +19,8 @@ import type { Request, Response } from 'express';
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from 'prom-client';
 import { finalize } from 'rxjs';
 import { Public } from '../auth/auth';
+import { PrismaService } from '../prisma/prisma.service';
+import { PlaySessionMetrics } from './play-session.metrics';
 
 /** Prometheus metrics, scraped by Grafana Alloy (deploy/grafana) and shipped to Grafana Cloud. */
 @Injectable()
@@ -39,6 +41,18 @@ export class MetricsService {
   readonly webhooks = new Counter({ name: 'nimbus_razorpay_webhooks_total', help: 'Razorpay webhooks received', labelNames: ['event', 'result'], registers: [this.registry] });
   readonly waitlist = new Counter({ name: 'nimbus_waitlist_events_total', help: 'Waitlist reservations / failures / approvals', labelNames: ['event'], registers: [this.registry] });
   readonly turnstile = new Counter({ name: 'nimbus_turnstile_checks_total', help: 'Cloudflare Turnstile verifications', labelNames: ['result'], registers: [this.registry] });
+
+  readonly queuePlayers = new Gauge({ name: 'nimbus_queue_players', help: 'Players in line', labelNames: ['region', 'line'], registers: [this.registry] });
+  readonly rigs = new Gauge({ name: 'nimbus_rigs', help: 'Machines by state', labelNames: ['region', 'status'], registers: [this.registry] });
+  readonly queueWait = new Histogram({ name: 'nimbus_queue_assigned_wait_seconds', help: 'From joining the line to getting a machine', labelNames: ['line'], buckets: [1, 5, 30, 60, 300, 900, 1800, 3600, 7200], registers: [this.registry] });
+  readonly sessionsEnded = new Counter({ name: 'nimbus_sessions_ended_total', help: 'Sessions by the reason they ended', labelNames: ['reason'], registers: [this.registry] });
+  readonly rigStart = new Histogram({ name: 'nimbus_rig_start_seconds', help: 'Time for a machine to start', buckets: [5, 15, 30, 60, 90, 120, 180, 300], registers: [this.registry] });
+  readonly activity = new Counter({ name: 'nimbus_activity_events_total', help: 'Queue and session events handed on', labelNames: ['result'], registers: [this.registry] });
+  readonly activityWaiting = new Gauge({ name: 'nimbus_activity_waiting', help: 'Events not yet handed on', registers: [this.registry] });
+  readonly activityOldest = new Gauge({ name: 'nimbus_activity_oldest_seconds', help: 'Age of the oldest event not yet handed on', registers: [this.registry] });
+
+  readonly events = new Counter({ name: 'nimbus_events_total', help: 'Everything in the activity log by type: sign-ups, logins, queue, sessions, payments, crashes, tampering', labelNames: ['type'], registers: [this.registry] });
+  readonly tamper = new Counter({ name: 'nimbus_tamper_attempts_total', help: 'Signatures and stream passes that were not genuine, each one counted', labelNames: ['type', 'reason'], registers: [this.registry] });
 
   constructor() {
     collectDefaultMetrics({ register: this.registry, prefix: 'nimbus_' });
@@ -69,6 +83,7 @@ class MetricsController {
   constructor(
     private readonly metrics: MetricsService,
     private readonly config: ConfigService,
+    private readonly play: PlaySessionMetrics,
   ) {}
 
   @Public()
@@ -81,11 +96,20 @@ class MetricsController {
       const want = Buffer.from(token);
       if (given.length !== want.length || !timingSafeEqual(given, want)) throw new UnauthorizedException();
     }
+    await this.play.refresh();
     res.setHeader('Content-Type', this.metrics.registry.contentType);
     res.send(await this.metrics.registry.metrics());
   }
 }
 
 @Global()
-@Module({ controllers: [MetricsController], providers: [MetricsService, { provide: APP_INTERCEPTOR, useClass: HttpMetricsInterceptor }], exports: [MetricsService] })
+@Module({
+  controllers: [MetricsController],
+  providers: [
+    MetricsService,
+    { provide: PlaySessionMetrics, useFactory: (prisma: PrismaService, metrics: MetricsService) => new PlaySessionMetrics(prisma, metrics.registry), inject: [PrismaService, MetricsService] },
+    { provide: APP_INTERCEPTOR, useClass: HttpMetricsInterceptor },
+  ],
+  exports: [MetricsService],
+})
 export class MetricsModule {}

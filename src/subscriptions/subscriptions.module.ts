@@ -8,6 +8,7 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsOptio
 import { WaitlistService } from '../waitlist/waitlist.service';
 import type { Request, Response } from 'express';
 import { InvoiceService } from '../invoices/invoice.service';
+import { ActivityLog } from '../activity/activity-log.service';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { activePlan, TRIAL, trialPrice } from '../common/plans';
 import { TurnstileService } from '../common/turnstile.service';
@@ -201,6 +202,7 @@ export class SubscriptionsController {
     private readonly turnstile: TurnstileService,
     private readonly config: ConfigService,
     private readonly invoices: InvoiceService,
+    private readonly events: ActivityLog,
   ) {}
 
   /** Public: yearly prices (with GST) and how many founding spots are left. */
@@ -278,8 +280,11 @@ export class SubscriptionsController {
   @Public()
   @Post('webhooks/razorpay')
   @HttpCode(200)
-  webhook(@Req() req: RawBodyRequest<Request>, @Headers('x-razorpay-signature') signature?: string, @Headers('x-razorpay-event-id') eventId?: string) {
-    if (!req.rawBody || !signature || !this.razorpay.verifyWebhook(req.rawBody, signature)) throw new BadRequestException('Invalid signature');
+  async webhook(@Req() req: RawBodyRequest<Request>, @Headers('x-razorpay-signature') signature?: string, @Headers('x-razorpay-event-id') eventId?: string) {
+    if (!req.rawBody || !signature || !this.razorpay.verifyWebhook(req.rawBody, signature)) {
+      await this.events.suspicious({ type: 'tamper.bad_signature', userId: null, reason: 'razorpay_webhook' }, req.ip);
+      throw new BadRequestException('Invalid signature');
+    }
     const id = eventId ?? `sha256:${createHash('sha256').update(req.rawBody).digest('hex')}`;
     return this.subs.handleWebhook(id, req.body);
   }

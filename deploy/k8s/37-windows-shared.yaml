@@ -1,0 +1,25 @@
+# The shared Windows disk as every player PC sees it: read-only, on as many nodes as needed. It is the same NVMesh volume as
+# windows-shared-v1-build (35-windows-copy.yaml), so nothing is copied. While any PC runs, that other claim, which can
+# write, must not be used: changing the disk under running PCs would break them. A new Windows version is a new volume.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: windows-shared-v1
+  labels: { app.kubernetes.io/part-of: nimbuz, nimbuz.com/purpose: shared-windows }
+spec:
+  accessModes: [ReadOnlyMany]
+  capacity: { storage: 256Gi }
+  claimRef: { apiVersion: v1, kind: PersistentVolumeClaim, name: windows-shared-v1, namespace: gaming }
+  csi:
+    driver: nvmesh-csi.excelero.com
+    volumeAttributes: { volume_name: csi-34def118-93f6-4840, volume_uuid: d1bb8d70-029c-11f2-9711-abd4347c8701, zone: single-zone-cluster }
+    volumeHandle: "single-zone-cluster:csi-34def118-93f6-4840:d1bb8d70-029c-11f2-9711-abd4347c8701:gaming"
+  nodeAffinity: { required: { nodeSelectorTerms: [{ matchExpressions: [{ key: nvmesh-csi.excelero.com/zone, operator: In, values: [single-zone-cluster] }] }] } }
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Block
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: windows-shared-v1, namespace: gaming, labels: { app.kubernetes.io/part-of: nimbuz, nimbuz.com/purpose: shared-windows } }
+spec: { accessModes: [ReadOnlyMany], volumeMode: Block, storageClassName: "", volumeName: windows-shared-v1, resources: { requests: { storage: 256Gi } } }

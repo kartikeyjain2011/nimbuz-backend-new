@@ -1,0 +1,1068 @@
+{
+  "uid": "nimbus-traffic",
+  "title": "Nimbus: traffic, peak times and capacity",
+  "tags": [
+    "nimbus"
+  ],
+  "timezone": "Asia/Kolkata",
+  "schemaVersion": 39,
+  "refresh": "1m",
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Right now",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "People online",
+      "description": "Waiting, called, starting or playing. Test players are left out",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\".+\"}))",
+          "legendFormat": "__auto",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Playing",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\"playing\"}))",
+          "legendFormat": "__auto",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Waiting for a machine",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\"waiting\"}))",
+          "legendFormat": "__auto",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Machines in use",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_machines{environment=\"$environment\",state=\"in_use\"}))",
+          "legendFormat": "__auto",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Machines there",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_machines{environment=\"$environment\",state=\"there\"}))",
+          "legendFormat": "__auto",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Days of history",
+      "description": "14 days for peak hours you can trust, 42 for weekdays",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select floor(extract(epoch from now() - \"firstHour\") / 86400)::int as days from \"TrafficState\" where \"environment\" = '$environment'",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 14
+              },
+              {
+                "color": "green",
+                "value": 42
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "People, live",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "grafanacloud-prom"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\"playing\"}))",
+          "legendFormat": "playing",
+          "refId": "A",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\"waiting\"}))",
+          "legendFormat": "waiting",
+          "refId": "B",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\"called|starting\"}))",
+          "legendFormat": "called or starting",
+          "refId": "C",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_machines{environment=\"$environment\",state=\"there\"}))",
+          "legendFormat": "machines there",
+          "refId": "D",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "row",
+      "title": "Peaks (exact, from the sessions themselves)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Most people at once, per hour",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select \"start\" as time, \"peakOnline\" as online, \"peakPlaying\" as playing, \"peakWaiting\" as waiting, \"machinesMost\" as \"machines there\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'hour' and $__timeFilter(\"start\") order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 16,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "Highest moments",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select what, n as people, to_char(at at time zone 'Asia/Kolkata', 'Dy DD Mon YYYY, HH12:MI:SS am') as \"when (India)\" from (select distinct on (v.what) v.o, v.what, v.n, v.at from \"TrafficPeriod\" t, lateral (values (1, 'online', \"peakOnline\", \"peakOnlineAt\"), (2, 'playing', \"peakPlaying\", \"peakPlayingAt\"), (3, 'waiting', \"peakWaiting\", \"peakWaitingAt\"), (4, 'machines in use', \"peakMachines\", \"peakMachinesAt\")) v(o, what, n, at) where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'hour' and $__timeFilter(\"start\") and v.n > 0 order by v.what, v.n desc, v.at) x order by o",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 16,
+        "y": 14,
+        "w": 8,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 12,
+      "type": "barchart",
+      "title": "Peak hours (India): average of each hour's peak",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select to_char(\"start\" at time zone 'Asia/Kolkata', 'HH24:00') as hour, round(avg(\"peakOnline\"), 2)::float8 as \"average peak\", max(\"peakOnline\") as highest from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'hour' and \"complete\" and $__timeFilter(\"start\") group by 1 order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "xTickLabelSpacing": 0,
+        "xField": "hour"
+      }
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Peak hours by weekday (average peak, India)",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select to_char(\"start\" at time zone 'Asia/Kolkata', 'HH24:00') as hour, round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 1), 1)::float8 as \"Mon\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 2), 1)::float8 as \"Tue\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 3), 1)::float8 as \"Wed\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 4), 1)::float8 as \"Thu\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 5), 1)::float8 as \"Fri\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 6), 1)::float8 as \"Sat\", round(avg(\"peakOnline\") filter (where extract(isodow from \"start\" at time zone 'Asia/Kolkata') = 7), 1)::float8 as \"Sun\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'hour' and \"complete\" and $__timeFilter(\"start\") group by 1 order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 23,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "cellOptions": {
+              "type": "color-background",
+              "mode": "gradient"
+            }
+          },
+          "color": {
+            "mode": "continuous-GrYlRd"
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hour"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {}
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "People and time",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "type": "barchart",
+      "title": "Different people per day",
+      "description": "Counted once each. They can't be added up across days",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select to_char(\"start\" at time zone 'Asia/Kolkata', 'DD Mon') as \"day\", \"newPlayers\" as \"new players\", \"players\" - \"newPlayers\" as \"returning players\", \"users\" - \"players\" as \"came, didn't play\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'day' and \"end\" >= $__timeFrom() and \"start\" <= $__timeTo() order by \"start\"",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "xTickLabelSpacing": 0,
+        "xField": "day",
+        "stacking": "normal"
+      }
+    },
+    {
+      "id": 16,
+      "type": "barchart",
+      "title": "Different people per month",
+      "description": "Counted once each. They can't be added up across days",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select to_char(\"start\" at time zone 'Asia/Kolkata', 'Mon YYYY') as \"month\", \"newPlayers\" as \"new players\", \"players\" - \"newPlayers\" as \"returning players\", \"users\" - \"players\" as \"came, didn't play\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'month' and \"end\" >= $__timeFrom() and \"start\" <= $__timeTo() order by \"start\"",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "xTickLabelSpacing": 0,
+        "xField": "month",
+        "stacking": "normal"
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Hours played per day",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select \"start\" as time, \"playedSeconds\" as \"played\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'day' and $__timeFilter(\"start\") order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Wait for a machine per day",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select \"start\" as time, \"waitMedian\" as \"half waited less than\", \"waitP90\" as \"9 of 10 waited less than\", \"waitLongest\" as longest from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'day' and $__timeFilter(\"start\") order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 8,
+        "y": 41,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Demand that wasn't served, per day",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select \"start\" as time, \"refused\" as \"no machine\", \"leftWaiting\" as \"gave up waiting\", \"missedTurn\" as \"missed their turn\", \"failed\" as \"machine failed\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'day' and $__timeFilter(\"start\") order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 16,
+        "y": 41,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Capacity and what comes next",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Machines used against machines there",
+      "description": "",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "nimbus-traffic"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "nimbus-traffic"
+          },
+          "rawSql": "select \"start\" as time, \"machineSeconds\" / nullif(\"machineSecondsAvailable\", 0) as \"share of machine time in use\" from \"TrafficPeriod\" where \"environment\" = '$environment' and \"dimension\" = 'all' and \"unit\" = 'hour' and $__timeFilter(\"start\") order by 1",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 50,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Forecast of people online (Grafana Machine Learning)",
+      "description": "Empty until the forecast exists. Needs production traffic: two days for a first daily pattern, two weeks for weekdays, and longer before it is good",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Mixed --"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "expr": "sum(max by (state, region) (nimbus_traffic_people{environment=\"$environment\",state=~\".+\"}))",
+          "legendFormat": "real",
+          "refId": "A",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-ml-metrics"
+          },
+          "expr": "nimbus_people_online:predicted{ml_forecast=\"yhat\"}",
+          "legendFormat": "expected",
+          "refId": "B",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-ml-metrics"
+          },
+          "expr": "nimbus_people_online:predicted{ml_forecast=\"yhat_upper\"}",
+          "legendFormat": "upper edge",
+          "refId": "C",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-ml-metrics"
+          },
+          "expr": "nimbus_people_online:predicted{ml_forecast=\"yhat_lower\"}",
+          "legendFormat": "lower edge",
+          "refId": "D",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 50,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "environment",
+        "label": "Site",
+        "type": "custom",
+        "query": "local,production",
+        "current": {
+          "text": "local",
+          "value": "local"
+        },
+        "options": [
+          {
+            "text": "local",
+            "value": "local",
+            "selected": true
+          },
+          {
+            "text": "production",
+            "value": "production",
+            "selected": false
+          }
+        ]
+      }
+    ]
+  }
+}

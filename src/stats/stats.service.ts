@@ -1,11 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import type { Tx } from '../prisma/sql';
 import { UsersService } from '../users/users.service';
 
 const XP_PER_MINUTE = 2;
 const XP_PER_LEVEL = 10_000;
-const dayKey = (d: Date) => Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 const DAY = 864e5;
+const IST_OFFSET_MS = 5.5 * 60 * 60_000;
+/** The calendar day in India, like the monthly hours: someone who plays at 1 am plays "today", not on the UTC day before. */
+export const dayKey = (d: Date) => Math.floor((d.getTime() + IST_OFFSET_MS) / DAY) * DAY;
 
 @Injectable()
 export class StatsService {
@@ -21,10 +24,10 @@ export class StatsService {
       this.prisma.userStats.upsert({ where: { userId }, create: { userId }, update: {} }),
       this.prisma.achievement.findMany({ include: { users: { where: { userId } } }, orderBy: { xp: 'asc' } }),
       this.prisma.device.findMany({ where: { userId }, orderBy: { lastSeenAt: 'desc' } }),
-      this.prisma.playSession.findMany({ where: { userId, startedAt: { gte: new Date(Date.now() - 7 * DAY) } }, select: { startedAt: true } }),
+      this.prisma.playSession.findMany({ where: { userId, runningAt: { gte: new Date(Date.now() - 8 * DAY) } }, select: { runningAt: true } }),
     ]);
 
-    const played = new Set(sessions.map((s) => dayKey(s.startedAt)));
+    const played = new Set(sessions.map((s) => dayKey(s.runningAt!)));
     const today = dayKey(new Date());
     const week = Array.from({ length: 7 }, (_, i) => {
       const d = today - (6 - i) * DAY;
@@ -50,42 +53,48 @@ export class StatsService {
     };
   }
 
-  /** Called when a session ends: XP, level, streak, games played, achievement progress. */
-  async recordSession(userId: string, gameSlug: string, minutes: number) {
-    const stats = await this.prisma.userStats.upsert({ where: { userId }, create: { userId }, update: {} });
-    const today = dayKey(new Date());
-    const last = stats.lastPlayedDay ? dayKey(stats.lastPlayedDay) : null;
-    const streak = last === today ? stats.currentStreak : last === today - DAY ? stats.currentStreak + 1 : 1;
-    const distinctGames = await this.prisma.playSession.findMany({ where: { userId, status: 'ended' }, distinct: ['gameSlug'], select: { gameSlug: true } });
-    const xp = stats.xp + minutes * XP_PER_MINUTE;
+  /**
+   * A finished session: library playtime, XP, level, streak, games played, achievements. Runs inside the transaction
+   * that notes the event as done (ActivityLog.once), so a session is counted once, whole or not at all.
+   */
+  async recordSession(tx: Tx, { userId, gameSlug, minutes, at }: { userId: string; gameSlug: string; minutes: number; at: Date }) {
+    // two sessions of one player are counted one after the other
+    await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+    await tx.$executeRaw`
+      INSERT INTO "LibraryItem" ("userId", "gameSlug", "lastPlayed", "playtimeMinutes") VALUES (${userId}, ${gameSlug}, ${at}, ${minutes})
+      ON CONFLICT ("userId", "gameSlug") DO UPDATE SET "lastPlayed" = GREATEST("LibraryItem"."lastPlayed", EXCLUDED."lastPlayed"), "playtimeMinutes" = "LibraryItem"."playtimeMinutes" + EXCLUDED."playtimeMinutes"`;
+
+    const stats = await tx.userStats.upsert({ where: { userId }, create: { userId }, update: {} });
+    const today = dayKey(at);
+    const last = stats.lastPlayedDay?.getTime() ?? null;
+    // an event that arrives late must not break a streak that has gone on since
+    const streak = last !== null && last >= today ? stats.currentStreak : last === today - DAY ? stats.currentStreak + 1 : 1;
+    const games = (await tx.playSession.findMany({ where: { userId, status: 'ended', runningAt: { not: null } }, distinct: ['gameSlug'], select: { gameSlug: true } })).length;
     const totalMinutes = stats.totalMinutes + minutes;
 
-    await this.prisma.userStats.update({
-      where: { userId },
-      data: { xp, level: 1 + Math.floor(xp / XP_PER_LEVEL), totalMinutes, gamesPlayed: distinctGames.length, currentStreak: streak, longestStreak: Math.max(stats.longestStreak, streak), lastPlayedDay: new Date(today) },
-    });
+    const own = await tx.achievement.findMany({ where: { gameSlug }, select: { id: true } });
+    let xp = stats.xp + minutes * XP_PER_MINUTE;
+    xp += await this.progress(tx, userId, 'first-steps', 1, 'set');
+    xp += await this.progress(tx, userId, 'marathon-player', Math.floor(totalMinutes / 60), 'set');
+    xp += await this.progress(tx, userId, 'explorer', games, 'set');
+    xp += await this.progress(tx, userId, 'on-fire', streak, 'set');
+    for (const a of own) xp += await this.progress(tx, userId, a.id, 1, 'add');
 
-    await Promise.all([
-      this.progress(userId, 'first-steps', 1, 'set'),
-      this.progress(userId, 'marathon-player', Math.floor(totalMinutes / 60), 'set'),
-      this.progress(userId, 'explorer', distinctGames.length, 'set'),
-      this.progress(userId, 'on-fire', streak, 'set'),
-      this.prisma.achievement.findMany({ where: { gameSlug } }).then((as) => Promise.all(as.map((a) => this.progress(userId, a.id, 1, 'add')))),
-    ]);
+    await tx.userStats.update({
+      where: { userId },
+      data: { xp, level: 1 + Math.floor(xp / XP_PER_LEVEL), totalMinutes, gamesPlayed: games, currentStreak: streak, longestStreak: Math.max(stats.longestStreak, streak), lastPlayedDay: new Date(Math.max(today, last ?? 0)) },
+    });
   }
 
-  private async progress(userId: string, achievementId: string, value: number, mode: 'set' | 'add') {
-    const a = await this.prisma.achievement.findUnique({ where: { id: achievementId } });
-    if (!a) return;
-    const current = await this.prisma.userAchievement.findUnique({ where: { userId_achievementId: { userId, achievementId } } });
-    if (current?.unlockedAt) return;
+  /** Moves an achievement forward. Returns the XP it brings when it's unlocked by this. */
+  private async progress(tx: Tx, userId: string, achievementId: string, value: number, mode: 'set' | 'add') {
+    const a = await tx.achievement.findUnique({ where: { id: achievementId } });
+    if (!a) return 0;
+    const current = await tx.userAchievement.findUnique({ where: { userId_achievementId: { userId, achievementId } } });
+    if (current?.unlockedAt) return 0;
     const progress = Math.min(a.goal, mode === 'add' ? (current?.progress ?? 0) + value : Math.max(current?.progress ?? 0, value));
-    const unlocked = progress >= a.goal;
-    await this.prisma.userAchievement.upsert({
-      where: { userId_achievementId: { userId, achievementId } },
-      create: { userId, achievementId, progress, unlockedAt: unlocked ? new Date() : null },
-      update: { progress, unlockedAt: unlocked ? new Date() : null },
-    });
-    if (unlocked) await this.prisma.userStats.update({ where: { userId }, data: { xp: { increment: a.xp } } });
+    const unlockedAt = progress >= a.goal ? new Date() : null;
+    await tx.userAchievement.upsert({ where: { userId_achievementId: { userId, achievementId } }, create: { userId, achievementId, progress, unlockedAt }, update: { progress, unlockedAt } });
+    return unlockedAt ? a.xp : 0;
   }
 }

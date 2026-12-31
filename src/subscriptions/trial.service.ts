@@ -1,14 +1,16 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import { TrialPass } from '@prisma/client';
+import { Prisma, TrialPass } from '@prisma/client';
+import { ActivityLog } from '../activity/activity-log.service';
 import { ClerkService } from '../auth/auth';
 import { TRIAL, trialPrice } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
+import type { Tx } from '../prisma/sql';
 import { UsersService } from '../users/users.service';
 import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService, type RzOrder } from './razorpay.service';
 
-/** A pass that can still start a session. */
-const usable = (p: TrialPass | null) => !!p && p.status === 'unused' && p.expiresAt > new Date();
+/** Whoever joined the line in time keeps the pass, even if it runs out while they wait. */
+const inLine: Prisma.QueueEntryWhereInput = { status: { in: ['waiting', 'ready'] } };
 
 /**
  * ₹99 trial pack: a one-time Razorpay order for a single TRIAL.minutes session on Standard-tier games,
@@ -23,19 +25,20 @@ export class TrialService {
     private readonly users: UsersService,
     private readonly mails: PurchaseMailService,
     private readonly clerk: ClerkService,
+    private readonly events: ActivityLog,
   ) {}
 
   /** Latest pass (expiring stale unused ones on the way). */
   async status(userId: string) {
-    await this.prisma.trialPass.updateMany({ where: { userId, status: 'unused', expiresAt: { lt: new Date() } }, data: { status: 'expired' } });
-    const pass = await this.prisma.trialPass.findFirst({ where: { userId }, orderBy: { purchasedAt: 'desc' } });
-    return { pass, price: trialPrice(), minutes: TRIAL.minutes, validDays: TRIAL.validDays, canStart: usable(pass) };
+    await this.prisma.trialPass.updateMany({ where: { userId, status: 'unused', expiresAt: { lt: new Date() }, queue: { none: inLine } }, data: { status: 'expired' } });
+    const ready = await this.usablePass(userId);
+    const pass = ready ?? (await this.prisma.trialPass.findFirst({ where: { userId }, orderBy: { purchasedAt: 'desc' } }));
+    return { pass, price: trialPrice(), minutes: TRIAL.minutes, validDays: TRIAL.validDays, canStart: !!ready };
   }
 
   /** A pass that can start a session right now, or null. */
-  async usablePass(userId: string) {
-    const { pass } = await this.status(userId);
-    return usable(pass) ? pass : null;
+  usablePass(userId: string) {
+    return this.prisma.trialPass.findFirst({ where: { userId, status: 'unused', OR: [{ expiresAt: { gt: new Date() } }, { queue: { some: inLine } }] }, orderBy: { purchasedAt: 'desc' } });
   }
 
   async checkout(userId: string) {
@@ -61,11 +64,19 @@ export class TrialService {
     if (!pass) {
       await this.users.ensure(userId);
       const now = new Date();
-      pass = await this.prisma.trialPass
-        .create({
-          data: { userId, orderId: order.id, paymentId, amount: order.amount_paid || order.amount, minutes: TRIAL.minutes, expiresAt: new Date(now.getTime() + TRIAL.validDays * 86_400_000) },
+      pass = await this.prisma
+        .$transaction(async (tx) => {
+          const bought = await tx.trialPass.create({
+            data: { userId, orderId: order.id, paymentId, amount: order.amount_paid || order.amount, minutes: TRIAL.minutes, expiresAt: new Date(now.getTime() + TRIAL.validDays * 86_400_000) },
+          });
+          await this.events.add(tx, [{ type: 'trial.bought', userId, trialPassId: bought.id, sourceId: `pay:${paymentId}`, data: { amountPaise: bought.amount, minutes: bought.minutes, usableUntil: bought.expiresAt.toISOString() } }]);
+          return bought;
         })
-        .catch(async () => (await this.prisma.trialPass.findUnique({ where: { orderId: order.id } }))!); // lost the race to the webhook
+        .catch(async (e) => {
+          const theirs = await this.prisma.trialPass.findUnique({ where: { orderId: order.id } });
+          if (!theirs) throw e;
+          return theirs; // the webhook was faster
+        });
       this.log.log(`trial pass ${pass.id} for ${userId} (order ${order.id})`);
     }
     await this.mirror(userId, pass);
@@ -75,25 +86,39 @@ export class TrialService {
     return { trial: pass };
   }
 
-  /** Claim the pass for a session (atomic, so it can't start two sessions). */
-  async start(passId: string, sessionId: string) {
-    const r = await this.prisma.trialPass.updateMany({ where: { id: passId, status: 'unused', expiresAt: { gt: new Date() } }, data: { status: 'active', sessionId, startedAt: new Date() } });
-    if (!r.count) throw new BadRequestException({ code: 'TRIAL_USED', message: 'This trial pass has already been used' });
-    const pass = await this.prisma.trialPass.findUniqueOrThrow({ where: { id: passId } });
-    await this.mirror(pass.userId, pass);
+  /* The three steps below are part of the session's own transaction: the pass can't say something else than the session. */
+
+  /** The session has begun. False = the pass is not available (any more). */
+  async claim(tx: Tx, passId: string, sessionId: string, joinedAt: Date) {
+    return (await tx.$executeRaw`UPDATE "TrialPass" SET "status" = 'active', "sessionId" = ${sessionId}, "startedAt" = clock_timestamp() WHERE "id" = ${passId} AND "status" IN ('unused', 'expired') AND "expiresAt" > ${joinedAt}`) === 1;
   }
 
-  /** The trial session ended (time up, or the player left): the pass is used. */
-  async finish(passId: string, usedSeconds: number) {
-    await this.prisma.trialPass.updateMany({ where: { id: passId, status: { in: ['unused', 'active'] } }, data: { status: 'used', usedSeconds, endedAt: new Date() } });
+  /** It was played, to the end or not: the pass is used. */
+  used(tx: Tx, passId: string, seconds: number, at: Date) {
+    return tx.$executeRaw`UPDATE "TrialPass" SET "status" = 'used', "usedSeconds" = LEAST(${seconds}::int, "minutes" * 60), "endedAt" = GREATEST(${at}, "startedAt") WHERE "id" = ${passId} AND "status" = 'active'`;
+  }
+
+  /** There was never a picture: the player still has the session they paid for, for at least another day. */
+  giveBack(tx: Tx, passId: string) {
+    return tx.$executeRaw`UPDATE "TrialPass" SET "status" = 'unused', "sessionId" = NULL, "startedAt" = NULL, "endedAt" = NULL, "expiresAt" = GREATEST("expiresAt", clock_timestamp() + interval '1 day') WHERE "id" = ${passId} AND "status" = 'active'`;
+  }
+
+  /** Bring the website's copy in line with the database. Throws when Clerk can't be reached, so it is tried again. */
+  async mirrorPass(passId: string) {
     const pass = await this.prisma.trialPass.findUnique({ where: { id: passId } });
-    if (pass) await this.mirror(pass.userId, pass);
+    if (pass) await this.copyToClerk(pass.userId, pass);
   }
 
   /** Copy the pass onto the Clerk user so the website can open the trial play pages without an API call. */
   private async mirror(userId: string, pass: TrialPass) {
-    await this.clerk.client.users
-      .updateUserMetadata(userId, { publicMetadata: { trial: { status: pass.status, minutes: pass.minutes, expiresAt: Math.floor(pass.expiresAt.getTime() / 1000) } } })
-      .catch((e) => this.log.warn(`Clerk trial mirror failed: ${(e as Error).message}`));
+    await this.copyToClerk(userId, pass).catch((e) => this.log.warn(`Clerk trial mirror failed: ${(e as Error).message}`));
+  }
+
+  private async copyToClerk(userId: string, pass: TrialPass) {
+    const trial = { status: pass.status, minutes: pass.minutes, expiresAt: Math.floor(pass.expiresAt.getTime() / 1000) };
+    const slow = new Promise<never>((_, no) => setTimeout(() => no(new Error('Clerk did not answer in 8 s')), 8_000).unref());
+    await Promise.race([this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { trial } }), slow]).catch((e: Error & { status?: number }) => {
+      if (e.status !== 404) throw e; // 404: the account is gone
+    });
   }
 }

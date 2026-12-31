@@ -1,0 +1,1228 @@
+{
+ "schemaVersion": 4,
+ "vm": "golden-windows-build",
+ "collectedAt": "2026-12-24T17:10:43.3012399Z",
+ "volume": {
+  "id": "NIMBUSGAME",
+  "letter": "F",
+  "label": "NimbusGames",
+  "fileSystem": "NTFS",
+  "sizeBytes": 8000432500736,
+  "freeBytes": 3389651079168
+ },
+ "stores": [
+  "steam",
+  "epic",
+  "ubisoft",
+  "ea"
+ ],
+ "games": [
+  {
+   "launcher": "steam",
+   "productId": "1057090",
+   "title": "Ori and the Will of the Wisps",
+   "path": "SteamLibrary\\steamapps\\common\\Ori and the Will of the Wisps",
+   "program": "SteamLibrary\\steamapps\\common\\Ori and the Will of the Wisps\\oriwotw.exe",
+   "version": "5845748",
+   "sizeBytes": 12149438740,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "108710",
+   "title": "Alan Wake",
+   "path": "SteamLibrary\\steamapps\\common\\Alan Wake",
+   "program": "SteamLibrary\\steamapps\\common\\Alan Wake\\AlanWake.exe",
+   "version": "14596864",
+   "sizeBytes": 13499209517,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "110800",
+   "title": "L.A. Noire",
+   "path": "SteamLibrary\\steamapps\\common\\L.A.Noire",
+   "program": "SteamLibrary\\steamapps\\common\\L.A.Noire\\PlayLAN.exe",
+   "version": "13185632",
+   "sizeBytes": 14774266797,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1222140",
+   "title": "Detroit: Become Human",
+   "path": "SteamLibrary\\steamapps\\common\\Detroit Become Human",
+   "program": "SteamLibrary\\steamapps\\common\\Detroit Become Human\\DetroitBecomeHuman.exe",
+   "version": "12158144",
+   "sizeBytes": 63077578235,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "1222680",
+   "title": "Need for Speed™ Heat ",
+   "path": "SteamLibrary\\steamapps\\common\\Need for Speed Heat",
+   "program": null,
+   "version": "10351341",
+   "sizeBytes": 37017563958,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1238810",
+   "title": "Battlefield™ V",
+   "path": "SteamLibrary\\steamapps\\common\\Battlefield V",
+   "program": null,
+   "version": "27068537",
+   "sizeBytes": 98580885320,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1238840",
+   "title": "Battlefield™ 1",
+   "path": "SteamLibrary\\steamapps\\common\\Battlefield 1",
+   "program": null,
+   "version": "27067632",
+   "sizeBytes": 87889970632,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1262560",
+   "title": "Need for Speed™ Most Wanted",
+   "path": "SteamLibrary\\steamapps\\common\\Need for Speed(TM) Most Wanted",
+   "program": null,
+   "version": "10351185",
+   "sizeBytes": 6981895681,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1262580",
+   "title": "Need for Speed™ Payback",
+   "path": "SteamLibrary\\steamapps\\common\\Need for Speed Payback",
+   "program": null,
+   "version": "10351388",
+   "sizeBytes": 30311913138,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1265920",
+   "title": "Life is Strange Remastered",
+   "path": "SteamLibrary\\steamapps\\common\\LIS - Remastered",
+   "program": "SteamLibrary\\steamapps\\common\\LIS - Remastered\\LiS.exe",
+   "version": "11330282",
+   "sizeBytes": 34898212673,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "1265930",
+   "title": "Life is Strange: Before the Storm Remastered",
+   "path": "SteamLibrary\\steamapps\\common\\LIS - Before the Storm Remastered",
+   "program": "SteamLibrary\\steamapps\\common\\LIS - Before the Storm Remastered\\Life is Strange - Before the Storm.exe",
+   "version": "20225312",
+   "sizeBytes": 28698158531,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "1659040",
+   "title": "HITMAN World of Assassination",
+   "path": "SteamLibrary\\steamapps\\common\\HITMAN 3",
+   "program": "SteamLibrary\\steamapps\\common\\HITMAN 3\\Launcher.exe",
+   "version": "27284921",
+   "sizeBytes": 88537544575,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "1846380",
+   "title": "Need for Speed™ Unbound",
+   "path": "SteamLibrary\\steamapps\\common\\Excalibur",
+   "program": null,
+   "version": "16690907",
+   "sizeBytes": 37539827450,
+   "incomplete": false,
+   "needs": [
+    "ea"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "1941540",
+   "title": "Mafia: The Old Country",
+   "path": "SteamLibrary\\steamapps\\common\\Mafia The Old Country",
+   "program": "SteamLibrary\\steamapps\\common\\Mafia The Old Country\\MafiaTheOldCountry\\Binaries\\Win64\\MafiaTheOldCountry.exe",
+   "version": "24975580",
+   "sizeBytes": 51984386081,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "1971870",
+   "title": "Mortal Kombat 1",
+   "path": "SteamLibrary\\steamapps\\common\\Mortal Kombat 1",
+   "program": "SteamLibrary\\steamapps\\common\\Mortal Kombat 1\\MK12.exe",
+   "version": "17941244",
+   "sizeBytes": 143375590854,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "200260",
+   "title": "Batman: Arkham City GOTY",
+   "path": "SteamLibrary\\steamapps\\common\\Batman Arkham City GOTY",
+   "program": "SteamLibrary\\steamapps\\common\\Batman Arkham City GOTY\\RunLauncher.bat",
+   "version": "3718300",
+   "sizeBytes": 19948606783,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "202750",
+   "title": "Alan Wake's American Nightmare",
+   "path": "SteamLibrary\\steamapps\\common\\alan wakes american nightmare",
+   "program": "SteamLibrary\\steamapps\\common\\alan wakes american nightmare\\alan_wakes_american_nightmare.exe",
+   "version": "7063",
+   "sizeBytes": 2487083212,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "208650",
+   "title": "Batman™: Arkham Knight",
+   "path": "SteamLibrary\\steamapps\\common\\Batman Arkham Knight",
+   "program": "SteamLibrary\\steamapps\\common\\Batman Arkham Knight\\Binaries\\Win64\\BatmanAK.exe",
+   "version": "13250859",
+   "sizeBytes": 57921215224,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "2239550",
+   "title": "Watch Dogs: Legion",
+   "path": "SteamLibrary\\steamapps\\common\\WatchDogs_Legion",
+   "program": "SteamLibrary\\steamapps\\common\\WatchDogs_Legion\\bin\\WatchDogsLegion.exe",
+   "version": "12637957",
+   "sizeBytes": 118433671532,
+   "incomplete": false,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "243470",
+   "title": "Watch_Dogs",
+   "path": "SteamLibrary\\steamapps\\common\\Watch_Dogs",
+   "program": "SteamLibrary\\steamapps\\common\\Watch_Dogs\\bin\\Watch_Dogs.exe",
+   "version": "11241563",
+   "sizeBytes": 14891912975,
+   "incomplete": false,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "261570",
+   "title": "Ori and the Blind Forest",
+   "path": "SteamLibrary\\steamapps\\common\\Ori",
+   "program": "SteamLibrary\\steamapps\\common\\Ori\\Ori.exe",
+   "version": "814852",
+   "sizeBytes": 7934653406,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "3035570",
+   "title": "Assassin's Creed Mirage",
+   "path": "SteamLibrary\\steamapps\\common\\Assassin's Creed Mirage",
+   "program": "SteamLibrary\\steamapps\\common\\Assassin's Creed Mirage\\ACMirage.exe",
+   "version": "21164535",
+   "sizeBytes": 70061909576,
+   "incomplete": false,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "307690",
+   "title": "Sleeping Dogs: Definitive Edition",
+   "path": "SteamLibrary\\steamapps\\common\\SleepingDogsDefinitiveEdition",
+   "program": "SteamLibrary\\steamapps\\common\\SleepingDogsDefinitiveEdition\\SDHDShip.exe",
+   "version": "979344",
+   "sizeBytes": 17727675374,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "312840",
+   "title": "Fahrenheit: Indigo Prophecy Remastered",
+   "path": "SteamLibrary\\steamapps\\common\\Kelvin",
+   "program": "SteamLibrary\\steamapps\\common\\Kelvin\\Fahrenheit.exe",
+   "version": "1134738",
+   "sizeBytes": 10089057761,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "35140",
+   "title": "Batman: Arkham Asylum GOTY Edition",
+   "path": "SteamLibrary\\steamapps\\common\\Batman Arkham Asylum GOTY",
+   "program": "SteamLibrary\\steamapps\\common\\Batman Arkham Asylum GOTY\\Binaries\\BmLauncher.exe",
+   "version": "597963",
+   "sizeBytes": 8471095333,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "359550",
+   "title": "Tom Clancy's Rainbow Six Siege",
+   "path": "SteamLibrary\\steamapps\\common\\Tom Clancy's Rainbow Six Siege",
+   "program": "SteamLibrary\\steamapps\\common\\Tom Clancy's Rainbow Six Siege\\RainbowSixLauncher.exe",
+   "version": "27413004",
+   "sizeBytes": 53329408628,
+   "incomplete": false,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "3768760",
+   "title": "007 First Light",
+   "path": "SteamLibrary\\steamapps\\common\\007 First Light",
+   "program": "SteamLibrary\\steamapps\\common\\007 First Light\\Retail\\007FirstLight.exe",
+   "version": "27382578",
+   "sizeBytes": 57796299355,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "387290",
+   "title": "Ori and the Blind Forest: Definitive Edition",
+   "path": "SteamLibrary\\steamapps\\common\\Ori DE",
+   "program": "SteamLibrary\\steamapps\\common\\Ori DE\\OriDE.exe",
+   "version": "1096284",
+   "sizeBytes": 11058189790,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "389730",
+   "title": "TEKKEN 7",
+   "path": "SteamLibrary\\steamapps\\common\\TEKKEN 7",
+   "program": "SteamLibrary\\steamapps\\common\\TEKKEN 7\\TEKKEN 7.exe",
+   "version": "10546199",
+   "sizeBytes": 86942923011,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "447040",
+   "title": "Watch_Dogs 2",
+   "path": "SteamLibrary\\steamapps\\common\\Watch_Dogs2",
+   "program": "SteamLibrary\\steamapps\\common\\Watch_Dogs2\\bin\\WatchDogs2.exe",
+   "version": "11638094",
+   "sizeBytes": 26281066517,
+   "incomplete": false,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "489830",
+   "title": "The Elder Scrolls V: Skyrim Special Edition",
+   "path": "SteamLibrary\\steamapps\\common\\Skyrim Special Edition",
+   "program": "SteamLibrary\\steamapps\\common\\Skyrim Special Edition\\SkyrimSELauncher.exe",
+   "version": "24914197",
+   "sizeBytes": 16092533099,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "524220",
+   "title": "NieR:Automata™",
+   "path": "SteamLibrary\\steamapps\\common\\NieRAutomata",
+   "program": "SteamLibrary\\steamapps\\common\\NieRAutomata\\NieRAutomata.exe",
+   "version": "26534214",
+   "sizeBytes": 44320374282,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "623990",
+   "title": "Tom Clancy's Rainbow Six Siege - Test Server",
+   "path": "SteamLibrary\\steamapps\\common\\Tom Clancy's Rainbow Six Siege - Test Server",
+   "program": null,
+   "version": "0",
+   "sizeBytes": 0,
+   "incomplete": true,
+   "needs": [
+    "ubisoft"
+   ]
+  },
+  {
+   "launcher": "steam",
+   "productId": "742420",
+   "title": "Saints Row",
+   "path": "SteamLibrary\\steamapps\\common\\Saints Row",
+   "program": "SteamLibrary\\steamapps\\common\\Saints Row\\sr5\\SRLauncher.exe",
+   "version": "12054873",
+   "sizeBytes": 63898844277,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "870780",
+   "title": "Control Ultimate Edition",
+   "path": "SteamLibrary\\steamapps\\common\\Control",
+   "program": "SteamLibrary\\steamapps\\common\\Control\\Control.exe",
+   "version": "21225456",
+   "sizeBytes": 45003193272,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "960910",
+   "title": "Heavy Rain",
+   "path": "SteamLibrary\\steamapps\\common\\HEAVY RAIN",
+   "program": "SteamLibrary\\steamapps\\common\\HEAVY RAIN\\HeavyRain.exe",
+   "version": "5236766",
+   "sizeBytes": 36949470843,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "steam",
+   "productId": "960990",
+   "title": "Beyond: Two Souls",
+   "path": "SteamLibrary\\steamapps\\common\\BEYOND Two Souls",
+   "program": "SteamLibrary\\steamapps\\common\\BEYOND Two Souls\\BeyondTwoSouls_Steam.exe",
+   "version": "5117920",
+   "sizeBytes": 46332929339,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "7613ed9b20b8444e88fc596a3679c470",
+   "namespace": "95d0b9561be1464cb43bd029e94cf526",
+   "appName": "38163ebe5d014a0a930686f1777643fa",
+   "title": "Ghostrunner Demo",
+   "path": "EpicGames\\GhostrunnerDemo",
+   "version": "1.02",
+   "sizeBytes": 7014573287,
+   "program": "EpicGames\\GhostrunnerDemo\\ghostrunner.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "0ece9f70f51b425781f14c914b108cac",
+   "namespace": "8b2d6cf2b45b41f1abe91bc5b7c1e8f9",
+   "appName": "0ef5f1eaa6be4d648f6e9252aa02c5cf",
+   "title": "UNCHARTED™: Legacy of Thieves Collection",
+   "path": "EpicGames\\UnchartedLOTC",
+   "version": "21058-42",
+   "sizeBytes": 133323952129,
+   "program": "EpicGames\\UnchartedLOTC\\U4Launch.bat",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "7cc6594cde4447f5a414dd791b997456",
+   "namespace": "77f2b98e2cef40c8a7437518bf420e47",
+   "appName": "81ed1e946da54050af4b3be7774ea038",
+   "title": "Cyberpunk 2077 Bonus Content",
+   "path": "EpicGames\\CP2077BonusContent",
+   "version": "1.02",
+   "sizeBytes": 3056727885,
+   "program": "EpicGames\\CP2077BonusContent\\here.bat",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "97b5a984dfdd4f0ab638605ac1cc3169",
+   "namespace": "b2df9b20c72446d690718965da41c7ad",
+   "appName": "f59de18db4dc445f88ffeff24d081234",
+   "title": "Amnesia: Rebirth",
+   "path": "EpicGames\\AmnesiaRebirth",
+   "version": "1.42",
+   "sizeBytes": 37317871978,
+   "program": "EpicGames\\AmnesiaRebirth\\AmnesiaRebirth.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "38649a203d904405ab9068e09dc5be91",
+   "namespace": "71d19da3678943098859baa9c4c39f95",
+   "appName": "e0fa47ae79514345823bff209ae29451",
+   "title": "A Plague Tale: Innocence",
+   "path": "EpicGames\\APlagueTale",
+   "version": "EGS_1.08.4",
+   "sizeBytes": 44622540394,
+   "program": "EpicGames\\APlagueTale\\APlagueTaleInnocence_x64.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "4106b71233fa4b4ba3b04c818fce91d4",
+   "namespace": "df37f065c3f14eadbf011177396e2966",
+   "appName": "8935bb3e1420443a9789fe01758039a5",
+   "title": "Alien: Isolation",
+   "path": "EpicGames\\AlienIsolation",
+   "version": "1.0RC5.284847.51533",
+   "sizeBytes": 24582582028,
+   "program": "EpicGames\\AlienIsolation\\AI.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "cda87250222e4bc5b088d781900de04d",
+   "namespace": "8ad9396e01f046aaa784a33f7e60dfbe",
+   "appName": "7dd3049c1e4f47d3976b4ef55d07bbcc",
+   "title": "Mafia III: Definitive Edition",
+   "path": "EpicGames\\MafiaIIIDE",
+   "version": "2024-09-23-v17",
+   "sizeBytes": 62446316563,
+   "program": "EpicGames\\MafiaIIIDE\\launcher.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "9f38657365ca4f309d08d0cafae6a453",
+   "namespace": "c1ccf2ba1bc1473abb6ca5168e1a670c",
+   "appName": "bf35243e8c3542e082bc7042e0592183",
+   "title": "Football Manager 2020",
+   "path": "EpicGames\\FootballManager2020",
+   "version": "1260-win",
+   "sizeBytes": 5848099972,
+   "program": "EpicGames\\FootballManager2020\\fm.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "8d95f63859cd4d7496b08ee8e503f624",
+   "namespace": "6b3b9698082c43cd9dcd7f68e3365e79",
+   "appName": "639977eecfd2497c941b71af949b5067",
+   "title": "NBA 2K21",
+   "path": "EpicGames\\NBA2K21",
+   "version": "1.12.135040",
+   "sizeBytes": 104006770992,
+   "program": "EpicGames\\NBA2K21\\NBA2K21.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "07982e8dd79a47e1a8a371fc2a344a85",
+   "namespace": "fd6a13a256014a22a83ff2aaacc30e00",
+   "appName": "bb5b67d981cd47779e98a3a678360238",
+   "title": "Grand Theft Auto: Vice City – The Definitive Edition",
+   "path": "EpicGames\\GTAViceCity",
+   "version": "1.0.112.48699928_v1",
+   "sizeBytes": 10054196610,
+   "program": "EpicGames\\GTAViceCity\\PlayGTAViceCity.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "epic",
+   "productId": "283080ad58e64fd084d30413888a571c",
+   "namespace": "0bd3e505924240adb702295fa08c1eff",
+   "appName": "a64dcf9b711a4a60a3c0b6f052dfc7da",
+   "title": "Wolfenstein: The New Order",
+   "path": "EpicGames\\WolfensteinTNO",
+   "version": "1.3.1",
+   "sizeBytes": 47772868294,
+   "program": "EpicGames\\WolfensteinTNO\\WolfNewOrder_x64.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "92cd8e3c23a6400986db14bef51caa51",
+   "namespace": "3c06b15a8a2845c0b725d4f952fe00aa",
+   "appName": "Barbet",
+   "title": "HITMAN",
+   "path": "EpicGames\\HITMAN",
+   "version": "4226454",
+   "sizeBytes": 48771415378,
+   "program": "EpicGames\\HITMAN\\Retail\\HITMAN.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "864c7bc2c2394f7dbd1b534aa068ff56",
+   "namespace": "e97659b501af4e3981d5430dad170911",
+   "appName": "fa4240e57a3c46b39f169041b7811293",
+   "title": "Hogwarts Legacy",
+   "path": "EpicGames\\HogwartsLegacy",
+   "version": "2013408",
+   "sizeBytes": 76455295591,
+   "program": "EpicGames\\HogwartsLegacy\\HogwartsLegacy.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "6f39a1e367f2441586f5ab1c170e456b",
+   "namespace": "4bc43145bb8245a5b5cc9ea262ffbe0e",
+   "appName": "be23672deb69402781cd47cc2919caf4",
+   "title": "Marvel's Spider-Man Remastered",
+   "path": "EpicGames\\MarvelsSpiderManRemaster",
+   "version": "Build_20260630.0",
+   "sizeBytes": 84844924207,
+   "program": "EpicGames\\MarvelsSpiderManRemaster\\Spider-Man.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "503273f691e04f4b8020f9fb4125a14b",
+   "namespace": "00b9ec358e1f46daa4f8e1194d5081d8",
+   "appName": "Heron",
+   "title": "Alan Wake",
+   "path": "EpicGames\\AlanWake",
+   "version": "01.07",
+   "sizeBytes": 9666507981,
+   "program": "EpicGames\\AlanWake\\alanwake.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "ff45e0eabd0c48d6950e369c79c26823",
+   "namespace": "caca23a0954f4c1aba1fdd7e277b81e2",
+   "appName": "d6264d56f5ba434e91d4b0a0b056c83a",
+   "title": "Tomb Raider GAME OF THE YEAR EDITION",
+   "path": "EpicGames\\TombRaiderGOTYE",
+   "version": "TRAS_15112021_838.0_1224060,275025(132814434654404397)",
+   "sizeBytes": 27762941382,
+   "program": "EpicGames\\TombRaiderGOTYE\\TombRaider.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "22a7b503221442daa2fb16ad37b6ccbf",
+   "namespace": "b30b6d1b4dfd4dcc93b5490be5e094e5",
+   "appName": "Heather",
+   "title": "Red Dead Redemption 2",
+   "path": "EpicGames\\RedDeadRedemption2",
+   "version": "1.0.1491.50_v5",
+   "sizeBytes": 128388029664,
+   "program": "EpicGames\\RedDeadRedemption2\\PlayRDR2.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "epic",
+   "productId": "1efa6e54bc134ec68ea15b5280da7ccd",
+   "namespace": "ceaa24233cdb4b678a1cf515e3a912e8",
+   "appName": "9bc4423d873845739cc99ab69b6bfbe9",
+   "title": "God's Trigger",
+   "path": "EpicGames\\GodsTrigger",
+   "version": "1.2.58760.3",
+   "sizeBytes": 7555714153,
+   "program": "EpicGames\\GodsTrigger\\GodsTrigger.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "a097ab8e676049db937cf49bba91dcf6",
+   "namespace": "3262906d93334603b399e106492b1217",
+   "appName": "0828ecd4297c4f89bfcc45420e695b67",
+   "title": "Grand Theft Auto: San Andreas – The Definitive Edition",
+   "path": "EpicGames\\GTASanAndreas",
+   "version": "1.0.112.48699929",
+   "sizeBytes": 20369629935,
+   "program": "EpicGames\\GTASanAndreas\\PlayGTASanAndreas.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "epic",
+   "productId": "a61625d8a2e04a4aaf033312c649616c",
+   "namespace": "4b5461ca8d1c488787b5200b420de066",
+   "appName": "890d9cf396d04922a1559333df419fed",
+   "title": "Shadow of the Tomb Raider: Definitive Edition",
+   "path": "EpicGames\\ShadowoftheTombRaider",
+   "version": "TR11_10072023_492.0_1227914_740629_133334955480774690_",
+   "sizeBytes": 67646312599,
+   "program": "EpicGames\\ShadowoftheTombRaider\\SOTTR.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "bc4e8f6978c640c6908fb0cc7710a693",
+   "namespace": "ee8802651a004c48999169fa32eb4903",
+   "appName": "e2e0a0f1e746426f9d8c2f2d1f697351",
+   "title": "Mafia: Definitive Edition",
+   "path": "EpicGames\\MafiaDE",
+   "version": "2024-09-23-v17",
+   "sizeBytes": 38170624772,
+   "program": "EpicGames\\MafiaDE\\launcher.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "3d61e00e299c4c0d914c7e63d81e7f70",
+   "namespace": "3622b6ddc5c849b1826085d5fe492eae",
+   "appName": "b5e42b0dc2f544a5bbb4080a433b8b71",
+   "title": "Nioh: The Complete Edition",
+   "path": "EpicGames\\Nioh",
+   "version": "Ver1.24.08.57450",
+   "sizeBytes": 79132005373,
+   "program": "EpicGames\\Nioh\\nioh_launcher.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "5b2c145a99284d87b0a46ca79ab75b59",
+   "namespace": "petunia",
+   "appName": "Petunia",
+   "title": "Metro 2033 Redux",
+   "path": "EpicGames\\Metro2033Redux",
+   "version": "0.1.0.0",
+   "sizeBytes": 8390181648,
+   "program": "EpicGames\\Metro2033Redux\\metro.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "89ac959bb33c4e9387fba4ef3ca2ffc3",
+   "namespace": "3ddd6a590da64e3686042d108968a6b2",
+   "appName": "91bfb663fe7a4b9698ba08bd80549b34",
+   "title": "God of War",
+   "path": "EpicGames\\GodofWar",
+   "version": "godofwar-12857-20230505",
+   "sizeBytes": 68984445991,
+   "program": "EpicGames\\GodofWar\\GoW.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "97eda0bbfbc64affa044a189e884e9b8",
+   "namespace": "87b7846d2eba4bc49eead0854323aba8",
+   "appName": "b7d4f369da144f15a518e7cd9302c6b7",
+   "title": "Dying Light 2 Stay Human: Bloody Ties",
+   "path": "EpicGames\\DyingLight2StayHuman",
+   "version": "1.29.3_6422187_hs3_cert_dlc_opera",
+   "sizeBytes": 348390451,
+   "program": null,
+   "addon": true,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "9079c2af609144d885be985ca3ddca7c",
+   "namespace": "107bd7324f39429ca4e7e9e44765d8cf",
+   "appName": "c070615314394e1ca8d4b66e5edf949b",
+   "title": "Mafia II: Definitive Edition",
+   "path": "EpicGames\\MafiaIIDE",
+   "version": "2024-09-23-v17",
+   "sizeBytes": 48526181447,
+   "program": "EpicGames\\MafiaIIDE\\pc\\Mafia2Launcher\\Launcher.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "bef85f6910e447c59bdcf2ab5b3eb404",
+   "namespace": "f696430be718494fac1d6542cfb22542",
+   "appName": "eb2c955d6a494dfb9b7e09e0145668a1",
+   "title": "Marvel’s Spider-Man: Miles Morales",
+   "path": "EpicGames\\MarvelsMilesMorales",
+   "version": "Build_20260630.0",
+   "sizeBytes": 63524543360,
+   "program": "EpicGames\\MarvelsMilesMorales\\MilesMorales.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "460088fc5e5045c0a67876fd10f7310b",
+   "namespace": "48ffecf4a89f4fd496817b0451384f39",
+   "appName": "f7cc1c999ac146f39b356f53e3489514",
+   "title": "Rise of the Tomb Raider: 20 Year Celebration",
+   "path": "EpicGames\\RiseoftheTombRaider",
+   "version": "TR2_30112021_1027.0_1224023_303770_132827583431143041_",
+   "sizeBytes": 38583062825,
+   "program": "EpicGames\\RiseoftheTombRaider\\ROTTR.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "2ca48de89c0a4bc39178057da5fe4aa9",
+   "namespace": "ec64a50e79884e28be9ac3d3cd4f5c12",
+   "appName": "3419b0161b3c4b5da5f33ab69ad030f0",
+   "title": "Grand Theft Auto III – The Definitive Edition",
+   "path": "EpicGames\\GTAIII",
+   "version": "1.0.112.48699928_v1",
+   "sizeBytes": 4955307732,
+   "program": "EpicGames\\GTAIII\\PlayGTA3.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "epic",
+   "productId": "563d27afe4544a648a0c222d73dedd84",
+   "namespace": "77f2b98e2cef40c8a7437518bf420e47",
+   "appName": "02855a2f4c044aa1a813b19f8c447fe1",
+   "title": "Cyberpunk 2077 - REDmod",
+   "path": "EpicGames\\Cyberpunk2077",
+   "version": "2.31_hotfix_RedMod",
+   "sizeBytes": 97226064,
+   "program": null,
+   "addon": true,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "ec549727d7084801a2ff7f63eb0e5459",
+   "namespace": "87b7846d2eba4bc49eead0854323aba8",
+   "appName": "Redstart",
+   "title": "Dying Light 2 Stay Human - Reloaded Edition",
+   "path": "EpicGames\\DyingLight2StayHuman",
+   "version": "1.29.3_6422187_hs3_cert",
+   "sizeBytes": 127746434415,
+   "program": "EpicGames\\DyingLight2StayHuman\\ph\\work\\bin\\x64\\DyingLightGame_x64_rwdi.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "94e6add7ed4f4a9f95bb490f28d90305",
+   "namespace": "64ae027afbd145d9b6e62bd96967fe66",
+   "appName": "da49ca987d764445bfeac7bc64cb8ff0",
+   "title": "A Plague Tale: Requiem",
+   "path": "EpicGames\\APlagueTaleRequiem",
+   "version": "20230706_1126",
+   "sizeBytes": 53081099450,
+   "program": "EpicGames\\APlagueTaleRequiem\\APlagueTaleRequiem_x64.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "5beededaad9743df90e8f07d92df153f",
+   "namespace": "77f2b98e2cef40c8a7437518bf420e47",
+   "appName": "Ginger",
+   "title": "Cyberpunk 2077",
+   "path": "EpicGames\\Cyberpunk2077",
+   "version": "2.31_hotfix",
+   "sizeBytes": 66400731896,
+   "program": "EpicGames\\Cyberpunk2077\\redprelauncher.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "6e563a2c0f5f46e3b4e88b5f4ed50cca",
+   "namespace": "0584d2013f0149a791e7b9bad0eec102",
+   "appName": "9d2d0eb64d5c44529cece33fe2a46482",
+   "title": "Grand Theft Auto V",
+   "path": "EpicGames\\GTAV",
+   "version": "1.0.3889.0_v1",
+   "sizeBytes": 129185525417,
+   "program": "EpicGames\\GTAV\\PlayGTAV.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": [
+    "rockstar"
+   ]
+  },
+  {
+   "launcher": "epic",
+   "productId": "88f4bb0bb06e4962a2042d5e20fb6ace",
+   "namespace": "2a09fb19b47f46dfb11ebd382f132a8f",
+   "appName": "63a665088eb1480298f1e57943b225d8",
+   "title": "Marvel's Guardians of the Galaxy",
+   "path": "EpicGames\\MarvelGOTG",
+   "version": "2984448",
+   "sizeBytes": 82615477054,
+   "program": "EpicGames\\MarvelGOTG\\retail\\gotg.exe",
+   "addon": false,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "b2666e211d334d15a0c29188d0abb6c8",
+   "namespace": "2a09fb19b47f46dfb11ebd382f132a8f",
+   "appName": "9596620d263b40c083ddf1f0c662c8ff",
+   "title": "Marvel's Guardians of the Galaxy: Social-Lord Outfit",
+   "path": "EpicGames\\MarvelGOTG",
+   "version": "2978210",
+   "sizeBytes": 335058,
+   "program": null,
+   "addon": true,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "4fe75bbc5a674f4f9b356b5c90567da5",
+   "namespace": "fn",
+   "appName": "Fortnite",
+   "title": "Fortnite",
+   "path": "EpicGames\\Fortnite",
+   "version": "++Fortnite+Release-42.10-CL-57819926-Windows",
+   "sizeBytes": 42117005061,
+   "program": "EpicGames\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteBootstrapper.exe",
+   "addon": false,
+   "incomplete": true,
+   "needs": []
+  },
+  {
+   "launcher": "epic",
+   "productId": "122e5e90b7b8424d930be8bc1a7e05fb",
+   "namespace": "b0cd075465c44f87be3b505ac04a2e46",
+   "appName": "8769e24080ea413b8ebca3f1b8c50951",
+   "title": "Grand Theft Auto V Enhanced",
+   "path": "EpicGames\\GTAVEnhanced",
+   "version": "1.0.1158.13_v1",
+   "sizeBytes": 103351504726,
+   "program": null,
+   "addon": false,
+   "incomplete": true,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "13504",
+   "title": "Assassin's Creed Valhalla",
+   "path": "Ubisoft\\Assassin's Creed Valhalla",
+   "program": "Ubisoft\\Assassin's Creed Valhalla\\ACValhalla.exe",
+   "sizeBytes": 157719819984,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "1875",
+   "title": "Assassin's Creed Syndicate",
+   "path": "Ubisoft\\Assassin's Creed Syndicate",
+   "program": "Ubisoft\\Assassin's Creed Syndicate\\ACS.exe",
+   "sizeBytes": 70337737648,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "2688",
+   "title": "WATCH_DOGS2",
+   "path": "Ubisoft\\WATCH_DOGS2",
+   "program": "Ubisoft\\WATCH_DOGS2\\bin\\WatchDogs2.exe",
+   "sizeBytes": 26781489029,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "3539",
+   "title": "Assassin's Creed Origins",
+   "path": "Ubisoft\\Assassin's Creed Origins",
+   "program": "Ubisoft\\Assassin's Creed Origins\\ACOrigins.exe",
+   "sizeBytes": 76399514407,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "4",
+   "title": "Assassin's Creed II",
+   "path": "Ubisoft\\Assassin's Creed II",
+   "program": "Ubisoft\\Assassin's Creed II\\AssassinsCreedIIGame.exe",
+   "sizeBytes": 7416184029,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "40",
+   "title": "Assassin's Creed Revelations",
+   "path": "Ubisoft\\Assassin's Creed Revelations",
+   "program": "Ubisoft\\Assassin's Creed Revelations\\ACRPR.exe",
+   "sizeBytes": 10349268653,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "4932",
+   "title": "Tom Clancy's The Division 2",
+   "path": "Ubisoft\\Tom Clancy's The Division 2",
+   "program": "Ubisoft\\Tom Clancy's The Division 2\\TheDivision2.exe",
+   "sizeBytes": 106338929370,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "5059",
+   "title": "Assassin's Creed Odyssey",
+   "path": "Ubisoft\\Assassin's Creed Odyssey",
+   "program": "Ubisoft\\Assassin's Creed Odyssey\\ACOdyssey.exe",
+   "sizeBytes": 83502275610,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "5183",
+   "title": "Assassin's Creed III Remastered",
+   "path": "Ubisoft\\Assassin's Creed III Remastered",
+   "program": "Ubisoft\\Assassin's Creed III Remastered\\ACIII.exe",
+   "sizeBytes": 46764960925,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "65043",
+   "title": "Assassin's Creed Black Flag Resynced",
+   "path": "Ubisoft\\Assassin's Creed Black Flag Resynced",
+   "program": "Ubisoft\\Assassin's Creed Black Flag Resynced\\ACBlackFlag.exe",
+   "sizeBytes": 72509574458,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "8006",
+   "title": "Assassin's Creed Shadows",
+   "path": "Ubisoft\\Assassin's Creed Shadows",
+   "program": "Ubisoft\\Assassin's Creed Shadows\\ACShadows.exe",
+   "sizeBytes": 157970626200,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ubisoft",
+   "productId": "82",
+   "title": "Assassin's Creed 1",
+   "path": "Ubisoft\\Assassin's Creed 1",
+   "program": "Ubisoft\\Assassin's Creed 1\\AssassinsCreed_Dx9.exe",
+   "sizeBytes": 7753945982,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "1028663",
+   "title": "A Way Out",
+   "path": "AWayOut",
+   "program": "AWayOut\\Haze1\\Binaries\\Win64\\AWayOut.exe",
+   "version": "1.2.0.2",
+   "sizeBytes": 22292505821,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "16425677",
+   "title": "EA SPORTS FC 26",
+   "path": "EA SPORTS FC 26",
+   "program": "EA SPORTS FC 26\\EAAntiCheat.GameServiceLauncher.exe",
+   "version": "1.0.139.20381",
+   "sizeBytes": 62432187359,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "16050355",
+   "title": "It Takes Two",
+   "path": "ItTakesTwo",
+   "program": "ItTakesTwo\\Nuts\\Binaries\\Win64\\ItTakesTwo.exe",
+   "version": "1.1.2.0",
+   "sizeBytes": 48098880972,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "198300",
+   "title": "STAR WARS Jedi - Survivor™",
+   "path": "Jedi Survivor",
+   "program": "Jedi Survivor\\SwGame\\Binaries\\Win64\\JediSurvivor.exe",
+   "version": "1.0.0.11",
+   "sizeBytes": 139560042391,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "196787",
+   "title": "Need for Speed™ Unbound",
+   "path": "Need for Speed Unbound",
+   "program": "Need for Speed Unbound\\NeedForSpeedUnbound.exe",
+   "version": "1.0.8.2541",
+   "sizeBytes": 37268429539,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "1184493",
+   "title": "skate.",
+   "path": "Skate",
+   "program": "Skate\\EAAnticheat.GameServiceLauncher.exe",
+   "version": "1.0.32.0",
+   "sizeBytes": 14179881685,
+   "incomplete": false,
+   "needs": []
+  },
+  {
+   "launcher": "ea",
+   "productId": "1011164",
+   "title": "The Sims™ 4",
+   "path": "The Sims 4",
+   "program": "The Sims 4\\Game\\Bin\\TS4_Launcher_x64.exe",
+   "version": "1.127.41.1030",
+   "sizeBytes": 28141459839,
+   "incomplete": false,
+   "needs": []
+  }
+ ],
+ "unclaimed": [
+  {
+   "path": "EpicGames\\NARAKABLADEPOINT",
+   "sizeBytes": 0,
+   "why": "empty folder"
+  },
+  {
+   "path": "EpicGames\\Overcooked2",
+   "sizeBytes": 0,
+   "why": "empty folder"
+  },
+  {
+   "path": "EpicGames\\Windbound",
+   "sizeBytes": 0,
+   "why": "empty folder"
+  },
+  {
+   "path": "Ubisoft\\Far Cry 3",
+   "sizeBytes": 11634513173,
+   "why": "Ubisoft Connect has no record of it"
+  },
+  {
+   "path": "VC",
+   "sizeBytes": 12994,
+   "why": "no launcher has a record of it"
+  }
+ ],
+ "launchers": {
+  "steam": true,
+  "epic": true,
+  "ubisoft": true,
+  "ea": false,
+  "rockstar": true
+ },
+ "problems": []
+}

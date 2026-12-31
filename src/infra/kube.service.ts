@@ -44,12 +44,14 @@ export class KubeService {
         ...(init.body !== undefined && { 'Content-Type': init.contentType ?? 'application/json' }),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(10_000), // a cluster that doesn't answer must not hold up everyone else's session
       // @ts-expect-error undici dispatcher is supported by Node's fetch
       dispatcher: this.dispatcher,
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      this.log.warn(`${init.method ?? 'GET'} ${path} → ${res.status} ${text.slice(0, 300)}`);
+      // "not there" and "already so" are normal answers while a machine starts or stops; the callers deal with them
+      if (res.status !== 404 && res.status !== 409) this.log.warn(`${init.method ?? 'GET'} ${path} → ${res.status} ${text.slice(0, 300)}`);
       const err = new Error(`Kubernetes ${res.status}: ${text.slice(0, 200)}`) as Error & { status: number };
       err.status = res.status;
       throw err;
