@@ -23,6 +23,17 @@ const MIN = 60_000;
 /** How long a comparison with the other side may be back. Three of its turns (service-checks.ts). */
 const CHECK_AGE: Record<string, number> = { clerk: 95 * MIN, razorpay: 35 * MIN, mail: 20 * MIN };
 
+export type Tool = { name: string; what: string; url: string };
+/** CONSOLE_TOOLS: where our other tools are, as a list of { name, what, url }. Only https: nothing else can hide behind a link. */
+export function toolsOf(raw: string | undefined): Tool[] {
+  try {
+    const list = JSON.parse(raw?.trim() || '[]') as unknown;
+    return Array.isArray(list) ? (list as Partial<Tool>[]).filter((t) => t?.name && /^https:\/\/[a-z0-9.-]+(\/|$)/.test(t.url ?? '')).map((t) => ({ name: String(t.name), what: String(t.what ?? ''), url: t.url! })) : [];
+  } catch {
+    return [];
+  }
+}
+
 const iso = (d: Date | number | null | undefined) => (d ? new Date(d).toISOString() : null);
 
 /** What is known about the numbers of our own parts, in a form that is easy to ask. */
@@ -54,7 +65,7 @@ export function compared(service: string, check: Check | undefined, now = Date.n
 /** Is everything working? Read from the numbers our cluster collects every minute, from the database, and by asking. */
 @Injectable()
 export class SystemService {
-  private last: { at: number; answer: Promise<{ at: string; numbersAt: string | null; parts: Part[] }> } | null = null;
+  private last: { at: number; answer: Promise<{ at: string; numbersAt: string | null; parts: Part[]; tools: Tool[] }> } | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -144,7 +155,7 @@ export class SystemService {
     add('others', 'neon', 'Neon', 'The database of our test system', 'off', "Only for localhost, on purpose: customers' data stays in our own cluster");
 
     const read = n.most('nimbus_facts_read_timestamp_seconds');
-    return { at: new Date().toISOString(), numbersAt: iso(read && read * 1000), parts };
+    return { at: new Date().toISOString(), numbersAt: iso(read && read * 1000), parts, tools: toolsOf(this.config.get<string>('CONSOLE_TOOLS')) };
   }
 
   private async series(): Promise<Series[]> {

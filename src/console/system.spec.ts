@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { holding } from './reports.service';
-import { compared, copies, numbers, type Series } from './system.service';
+import { compared, copies, numbers, type Series, toolsOf } from './system.service';
 
 const series = (name: string, metric: Record<string, string>, value: number): Series => ({ metric: { __name__: name, ...metric }, value: [0, String(value)] });
 
@@ -26,6 +26,13 @@ describe('is everything working?', () => {
     expect(compared('clerk', check({ okAt: ago(36) }), now).state).toBe('ok'); // that one is looked at every half hour
     expect(compared('razorpay', check({ lastError: 'timeout' }), now)).toEqual({ state: 'down', says: 'The last look failed: timeout' });
     expect(compared('razorpay', check({ open: 2, detail: { open: { not_booked: 2 } } }), now)).toEqual({ state: 'look', says: '2 things to decide: 2 × not booked' });
+  });
+});
+
+describe('the links to our other tools', () => {
+  it('are only real ones, and a wrong setting takes nothing else down', () => {
+    expect(toolsOf('[{"name":"Grafana","what":"Charts","url":"https://x.grafana.net/d/live"},{"name":"Trick","url":"javascript:alert(1)"},{"name":"Plain","url":"http://x.test/"},{"url":"https://x.test/"},null]')).toEqual([{ name: 'Grafana', what: 'Charts', url: 'https://x.grafana.net/d/live' }]);
+    for (const wrong of [undefined, '', 'not json', '{"name":"x"}', '5']) expect(toolsOf(wrong)).toEqual([]);
   });
 });
 

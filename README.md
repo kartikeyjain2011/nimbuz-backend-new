@@ -32,6 +32,7 @@ npm run start:dev                   # http://localhost:4000  ·  docs at /docs
 | `ADMIN_USER_IDS` | Clerk user ids of our own team. They play as Performance, and only they get answers in the team's console |
 | `CONSOLE_ORIGIN` | Where the team's console is, e.g. `https://admin.example.com`. Everything under `/v1/infra/report`, `/v1/infra/control` and `/v1/infra/traffic` only takes sign-ins made there |
 | `CONSOLE_ACCESS_URL`, `CONSOLE_ACCESS_AUD` | The Cloudflare Access application in front of the console: `https://<team>.cloudflareaccess.com` and its audience tag. The console passes Access's signature on as `X-Console-Pass`. In production nobody gets in without these three |
+| `CONSOLE_TOOLS` | Links to our other tools, shown in the console: `[{"name":"…","what":"…","url":"https://…"}]` |
 | `CORS_ORIGINS` | Website origin(s), comma-separated |
 
 ## Auth
