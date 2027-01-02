@@ -80,18 +80,32 @@ export const UNPAID_WINDOW_MS = 60 * MIN;
 /* ---------- who gets a machine ---------- */
 
 export type Waiting = { id: string; kind: string; plan: PlanId; game: string };
-export type FreeRig = { name: string; tier: PlanId };
+export type FreeRig = { name: string; tier: PlanId; /** the server and the graphics card it is on; unknown = nobody else is taken to be there */ node?: string | null; card?: string | null };
+/** How many players each card has right now. */
+export type CardLoad = { node: string | null; card: string | null; players: number };
 
 /**
  * Which player gets which machine. `waiting` is in line order, `rigs` longest-free first.
  * Paying players first; a trial player only gets a machine that no paying player in line could use, and never more than
  * `trials` at once. Everyone gets the smallest machine that runs their plan, so the big ones stay free for the plans
- * that need them.
+ * that need them. Of those, the one whose graphics card has the fewest players (`loads`), then whose server has the fewest,
+ * then the longest free: a card that several share while others are idle gives each of them less.
  * `onePerGame`: Standard and trial players take turns per game, so whoever is served keeps the next one of them out of
  * that game. `waiting` is then without those whose game is already being played.
  */
-export function assign(waiting: readonly Waiting[], rigs: readonly FreeRig[], room: { seats: number; trials: number; onePerGame?: boolean }) {
+export function assign(waiting: readonly Waiting[], rigs: readonly FreeRig[], room: { seats: number; trials: number; onePerGame?: boolean }, loads: readonly CardLoad[] = []) {
   const free = [...rigs];
+  const onNode = new Map<string, number>();
+  const onCard = new Map<string, number>();
+  const add = (r: { node?: string | null; card?: string | null }, n: number) => {
+    if (!r.node) return;
+    onNode.set(r.node, (onNode.get(r.node) ?? 0) + n);
+    if (r.card) onCard.set(`${r.node} ${r.card}`, (onCard.get(`${r.node} ${r.card}`) ?? 0) + n);
+  };
+  for (const l of loads) add(l, l.players);
+  /** smaller is better: size, players on the card, players on the server */
+  const rank = (r: FreeRig) => [tier(r.tier), onCard.get(`${r.node} ${r.card}`) ?? 0, onNode.get(r.node ?? '') ?? 0];
+  const before = (a: number[], b: number[]) => { const i = a.findIndex((x, k) => x !== b[k]); return i >= 0 && a[i] < b[i]; };
   const taken = new Set<string>();
   const turns: { id: string; rig: string }[] = [];
   let { seats, trials } = room;
@@ -99,10 +113,12 @@ export function assign(waiting: readonly Waiting[], rigs: readonly FreeRig[], ro
     if (room.onePerGame && takesTurnsPerGame(p.plan) && taken.has(p.game)) return false;
     let best = -1;
     free.forEach((r, i) => {
-      if (tier(r.tier) >= tier(p.plan) && (best < 0 || tier(r.tier) < tier(free[best].tier))) best = i;
+      if (tier(r.tier) >= tier(p.plan) && (best < 0 || before(rank(r), rank(free[best])))) best = i;
     });
     if (best < 0) return false;
-    turns.push({ id: p.id, rig: free.splice(best, 1)[0].name });
+    const [rig] = free.splice(best, 1);
+    add(rig, 1); // the next one in this round sees them already
+    turns.push({ id: p.id, rig: rig.name });
     taken.add(p.game);
     seats--;
     return true;

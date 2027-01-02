@@ -12,6 +12,15 @@ const HOUR = 3600e3;
 /** An empty PC that doesn't answer for this long is started as new, and not again before the second time is over. */
 const SILENT_MS = 180e3;
 const AGAIN_MS = 600e3;
+/** While somebody plays the PC looks by itself and answers when something happens, at the latest after this many seconds. Between two looks
+ *  nobody looks for a second: the longer one is, the less often that happens, and the less the game has to share its processors. */
+const LOOK_S = 8;
+const WAKE = "[IO.File]::WriteAllText('C:\\ProgramData\\Nimbuz\\Library\\wake.txt', ''); 'ok'";
+/** What the backend can ask for, and the helper's word for it. Anything else is an error: an order nobody knows must never be taken for "close". */
+const ACTIONS = { open: 'Open', close: 'Close', reload: 'Reload' };
+/** Which graphics card a PC's share is on: the address of the share without its last two numbers. A card has several such addresses. */
+const CARD = "for v in $(env | sed -n 's/^MDEV_PCI_RESOURCE_[^=]*=//p' | tr ',' ' '); do readlink -f /sys/bus/mdev/devices/$v; done";
+export const cardOf = (text) => /([0-9a-f]{4}:[0-9a-f]{2}):[0-9a-f]{2}\.[0-9a-f]\/[0-9a-f-]{36}\s*$/m.exec(text)?.[1] ?? null;
 
 export class Pc {
   state = 'starting';
@@ -22,19 +31,27 @@ export class Pc {
   answeredAt = 0;
   /** where it is in the cluster, and since when it runs */
   ip = null;
+  node = null;
+  card = null;
   startedAt = 0;
+  /** Steam and Epic are at their sign-in. Without that no player gets it, unless it is the stores that are down (Crew) */
+  storesReady = false;
+  /** since when they don't get there, and what is missing */
+  coldAt = null;
+  cold = '';
   /** taken out for a moment: gets no player */
   withdrawn = false;
   /** what it does next when nobody is on it: 'fresh' = start as new, 'scan' = look for new games, 'fresh-scan' = both */
   wants = null;
   /** asked before an empty PC is started as new. False = a player has it */
   withdraw = async () => true;
+  /** may it be used although its stores didn't open? */
+  anyway = () => false;
   #pod = null;
   #facts = null;
   #clean = null;
   #idle = false;
-  /** the game was running when we last looked */
-  #runs = false;
+  #nextCard = 0;
   #silentSince = null;
   #repairedAt = -Infinity;
   #nextScan;
@@ -51,7 +68,8 @@ export class Pc {
     this.release = sha(JSON.stringify([backend, Object.entries(files).map(([n, b]) => [n, sha(b)]), engine && [engine.version, sha(engine.zip)]])).slice(0, 16);
   }
 
-  takesPlayers = () => (this.state === 'free' || this.state === 'playing') && !this.withdrawn && this.now() - this.answeredAt < 60e3;
+  takesPlayers = () => (this.state === 'playing' || (this.state === 'free' && (this.storesReady || this.anyway()))) && !this.withdrawn && this.now() - this.answeredAt < 60e3;
+  coldFor = () => (this.coldAt === null ? 0 : this.now() - this.coldAt);
 
   /** Only a PC that forgets everything at every start may be touched: never golden, never one that keeps its disk. */
   async #mine() {
@@ -73,11 +91,19 @@ export class Pc {
     await this.#mine();
     this.#pod = pod;
     this.ip = pod.ip;
+    this.node = pod.node ?? null;
+    this.card = null; // every start may bring it to another one
+    this.#nextCard = 0;
     this.startedAt = pod.startedAt;
     try {
-      // whoever led before us has prepared it, and somebody may be playing on it: nothing is done twice
-      if (pod.notes[NOTE] === this.release) return this.log('taken over as it is');
+      // whoever led before us has prepared it, and somebody may be playing on it: nothing is done twice. The stores were fine then
+      if (pod.notes[NOTE] === this.release) {
+        this.storesReady = true;
+        return this.log('taken over as it is');
+      }
       this.state = 'preparing';
+      this.storesReady = false;
+      this.#nextWarm = this.now();
       await this.slot(async () => {
         await this.#install();
         await this.#installEngine().catch((e) => this.log(`the stream engine stays as it is: ${e.message}`));
@@ -92,6 +118,55 @@ export class Pc {
       this.#pod = null;
       throw e;
     }
+  }
+
+  /**
+   * Waits for a look. An order that comes meanwhile (the player has ended the session, or wants the sign-in once more) doesn't wait for
+   * its end: the PC is woken, and the order is handed out again at the next question.
+   */
+  async #attend(look) {
+    let over = false;
+    const done = look.then(() => (over = true), () => (over = true));
+    for (;;) {
+      await Promise.race([done, sleep(1000)]);
+      if (over) return look;
+      const said = await this.api('rigs/launch', { vm: this.name }).catch(() => null);
+      if (over) return look;
+      if (said && (said.order || !said.watch)) {
+        await this.#ps(WAKE).catch(() => {});
+        return look;
+      }
+    }
+  }
+
+  /** Nobody has to wait for this, and a PC without it can be used all the same. */
+  async #locate() {
+    if (this.card || this.now() < this.#nextCard) return;
+    this.#nextCard = this.now() + 60e3;
+    this.card = cardOf(await this.kube.exec(this.#pod.name, 'compute', ['bash', '-c', CARD], '').catch(() => ''));
+  }
+
+  /** Nobody is here: Steam and Epic wait at their sign-in, so the next player sees it at once. */
+  async #openStores() {
+    this.#nextWarm = this.now() + 60e3;
+    let w;
+    try {
+      w = await this.#helper('Warm');
+    } catch (e) {
+      // the look itself failed. Counted like a store that doesn't open: should that happen on every PC, they all stay in use (Crew)
+      this.storesReady = false;
+      this.coldAt ??= this.now();
+      this.cold = e.message;
+      throw e;
+    }
+    this.storesReady = !!w.warm;
+    this.cold = w.warm ? '' : w.why;
+    if (w.warm) this.coldAt = null;
+    else {
+      this.coldAt ??= this.now();
+      this.#nextWarm = this.now() + 15e3;
+    }
+    if (w.why) this.log(w.warm ? 'Steam and Epic are open at their sign-in, ready for the next player' : `not kept ready: ${w.why}`);
   }
 
   async #install() {
@@ -127,6 +202,9 @@ export class Pc {
     const before = (await this.kube.vmi(this.name))?.metadata.uid;
     this.state = 'resetting';
     this.#pod = null;
+    this.storesReady = false;
+    this.coldAt = null;
+    this.cold = '';
     await this.kube.deleteVmi(this.name);
     for (const until = this.now() + 420e3; ; ) {
       await sleep(3000, null, { signal });
@@ -154,34 +232,34 @@ export class Pc {
   /** One turn. Returns how long to wait before the next. */
   async turn(signal) {
     await this.ready();
+    await this.#locate();
     const said = await this.api('rigs/launch', { vm: this.name, ...(this.#clean ? { clean: this.#clean } : this.#facts ? { launch: this.#facts } : {}) });
     const { order, watch } = said;
     this.#facts = this.#clean = null;
     this.#idle = !order && !watch;
-    if (!watch) this.#runs = false;
     if (order?.do === 'clean') {
       this.log('session over: starting as new for the next player');
       await this.startAsNew(signal);
       this.#clean = await this.#helper('Clean', order);
-      this.#nextWarm = this.now();
+      // before the backend hears that it is clean: from then on a player can get it
+      if (this.#clean.clean) await this.#openStores().catch((e) => this.log(`the stores: ${e.message}`));
       this.log(this.#clean.clean ? 'signed out everywhere, ready for the next player' : `NOT CLEAN, kept from the next player: ${this.#clean.left.join('; ')}`);
       return this.#clean.clean ? 200 : 15_000;
     }
     if (order) {
+      const action = ACTIONS[order.do];
+      if (!action) throw new Error(`the backend asks for something this manager doesn't know: ${order.do}`);
       this.state = 'playing';
-      this.log(order.do === 'open' ? `open ${order.path} with ${order.launcher} (attempt ${order.attempt})` : 'close what the session opened');
-      this.#facts = await this.#helper(order.do === 'open' ? 'Open' : 'Close', order);
+      this.log(order.do === 'open' ? `open ${order.path} with ${order.launcher} (attempt ${order.attempt})` : order.do === 'reload' ? `load the store's sign-in again (${order.n})` : 'close what the session opened');
+      this.#facts = await this.#helper(action, order);
       if (this.#facts.error) this.log('refused:', this.#facts.error);
       return 0;
     }
     if (watch) {
       this.state = 'playing';
-      // while the game runs the PC answers at the moment it ends, at the latest after two seconds; that also is often enough to
-      // stop another one before it gets going. Without a game it is asked again right away
-      this.#facts = await this.#helper('State', null, this.#runs ? ' -Wait 2' : '');
-      const ended = this.#runs && !this.#facts?.program;
-      this.#runs = !!this.#facts?.program;
-      return this.#runs || ended ? 0 : 300;
+      // it answers at the moment something changes: the game or the store is closed, somebody has signed in, a program starts
+      this.#facts = await this.#attend(this.#helper('State', null, ` -Wait ${LOOK_S}`));
+      return 0;
     }
     this.state = 'free';
     if (this.wants === 'fresh' || this.wants === 'fresh-scan') {
@@ -190,6 +268,7 @@ export class Pc {
       if (!(await this.withdraw())) return 700;
       try {
         await this.startAsNew(signal);
+        await this.#openStores().catch((e) => this.log(`the stores: ${e.message}`));
         this.wants = then;
       } finally {
         this.withdrawn = false;
@@ -203,10 +282,7 @@ export class Pc {
       this.onScan(this.name, r);
       this.log(`scan: ${r.received} installed, ${r.created} new, ${r.missing} gone (${r.status})`);
     } else if (this.now() >= this.#nextWarm) {
-      // nobody here: Steam and Epic wait at their sign-in, so the next player sees it at once
-      this.#nextWarm = this.now() + 60e3;
-      const w = await this.#helper('Warm');
-      if (w.why) this.log(w.warm ? 'Steam and Epic are open at their sign-in, ready for the next player' : `not kept ready: ${w.why}`);
+      await this.#openStores();
     }
     return 700;
   }

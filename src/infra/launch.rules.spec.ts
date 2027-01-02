@@ -1,4 +1,4 @@
-import { isInside, launchMessage, nextStep, type Launch, type LaunchFacts } from './launch.rules';
+import { isInside, launchMessage, nextStep, reloadAnswer, type Launch, type LaunchFacts } from './launch.rules';
 
 const launch = (l: Partial<Launch> = {}): Launch => ({ state: 'opening', attempt: 1, needs: null, openedSeconds: 10, signInSeconds: 0, there: true, tells: true, ...l });
 const facts = (f: Partial<LaunchFacts> = {}): LaunchFacts => ({ id: 'x', attempt: 1, launcherUp: true, signedIn: true, ...f });
@@ -27,6 +27,36 @@ describe('launching a game', () => {
     // PlayGTAV.exe ends while Rockstar's launcher is still on its way to the game
     expect(nextStep(launch({ state: 'starting', needs: 'rockstar' }), facts({ ranSeconds: 4, goneSeconds: 60 }))).toEqual({ state: 'starting' });
     expect(nextStep(launch({ state: 'starting', needs: 'rockstar' }), facts({ ranSeconds: 4, goneSeconds: 95 }))).toEqual({ state: 'opening', again: true });
+  });
+
+  it('leaves a player alone who signs in to the second store, also when the start program ran for ten seconds', () => {
+    // Red Dead Redemption 2 on 2 January 2027: it was called running, went to Rockstar's launcher, and was opened again after six seconds
+    const ran = launch({ state: 'running', needs: 'rockstar', openedSeconds: 60 });
+    expect(nextStep(ran, facts({ ranSeconds: 12, goneSeconds: 7, asks: 'account', second: 'rockstar' }))).toEqual({ state: 'starting' });
+    expect(nextStep(ran, facts({ ranSeconds: 12, goneSeconds: 200, asks: 'account', second: 'rockstar' }))).toEqual({ state: 'starting' });
+    expect(nextStep(ran, facts({ ranSeconds: 12, goneSeconds: 60 }))).toEqual({ state: 'starting' });
+    // not for ever, and a game that was played and closed still ends at once
+    expect(nextStep(ran, facts({ ranSeconds: 12, goneSeconds: 301, asks: 'account', second: 'rockstar' }))).toEqual({ state: 'opening', again: true });
+    expect(nextStep(ran, facts({ ranSeconds: 600, goneSeconds: 6, asks: 'account', second: 'rockstar' }))).toEqual({ state: 'closed' });
+    // without a second store nothing changes
+    expect(nextStep(launch({ state: 'running' }), facts({ ranSeconds: 12, goneSeconds: 2 }))).toEqual({ state: 'opening', again: true });
+  });
+
+  it("gives Rockstar's launcher the time to renew itself, and the others as before", () => {
+    const l = launch({ state: 'starting', needs: 'rockstar' });
+    expect(nextStep(l, facts({ second: 'rockstar', secondGone: 30 }))).toEqual({ state: 'starting' });
+    expect(nextStep(l, facts({ second: 'rockstar', secondGone: 46 }))).toEqual({ state: 'failed', reason: 'second_closed' });
+    expect(nextStep(l, facts({ second: 'ea', secondGone: 9 }))).toEqual({ state: 'failed', reason: 'second_closed' });
+  });
+
+  it('lets the sign-in be loaded again only while it is open, by a PC that can do it, and not all the time', () => {
+    const l = { state: 'sign_in', reloadsAsked: 0, reloadsDone: 0, signedInAt: null } as const;
+    expect(reloadAnswer(l, null)).toBe('yes');
+    expect(reloadAnswer(l, 14.9)).toBe('too_soon');
+    expect(reloadAnswer(l, 15)).toBe('yes');
+    expect(reloadAnswer({ ...l, reloadsDone: null }, null)).toBe('not_now');
+    expect(reloadAnswer({ ...l, signedInAt: new Date() }, null)).toBe('not_now');
+    for (const state of ['queued', 'opening', 'starting', 'running', 'closed', 'failed'] as const) expect(reloadAnswer({ ...l, state }, null)).toBe('not_now');
   });
 
   it('waits for the player when the store asks something, and says what', () => {
@@ -95,7 +125,9 @@ describe('launching a game', () => {
     // it opens itself again to apply a setting
     expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 1 }))).toEqual({ state: 'running' });
     // and ends when the game is closed too
-    expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 9 })).state).toBe('closed');
+    // (and it was the game that they closed last)
+    expect(nextStep(launch({ state: 'running' }), facts({ launcherUp: false, launcherGone: 120, ranSeconds: 300, goneSeconds: 2 }))).toEqual({ state: 'closed' });
+    expect(nextStep(launch({ state: 'running' }), facts({ signedIn: false, signedOut: 50, ranSeconds: 300, goneSeconds: 2 }))).toEqual({ state: 'closed' });
   });
 
   it('ends when the store is closed before the game runs', () => {

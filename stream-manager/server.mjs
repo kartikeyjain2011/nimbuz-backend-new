@@ -39,7 +39,8 @@ export function metrics(pcs, leading, pool = null, crew = null) {
   each('nimbuz_pc_reset_seconds', 'gauge', (p) => p.lastResetSeconds);
   each('nimbuz_pc_resets_total', 'counter', (p) => p.resets);
   each('nimbuz_pc_repairs_total', 'counter', (p) => p.repairs);
-  if (crew) lines.push('# TYPE nimbuz_backend_ok gauge', `nimbuz_backend_ok ${crew.trouble ? 0 : 1}`, '# TYPE nimbuz_pcs_ready gauge', `nimbuz_pcs_ready ${pcs.filter((p) => p.state === 'free' && p.takesPlayers()).length}`, ...(crew.lastScan ? ['# TYPE nimbuz_library_scanned_seconds_ago gauge', `nimbuz_library_scanned_seconds_ago ${Math.round((Date.now() - Date.parse(crew.lastScan.at)) / 1000)}`] : []));
+  each('nimbuz_pc_stores_ready', 'gauge', (p) => (p.state === 'free' ? (p.storesReady ? 1 : 0) : null));
+  if (crew) lines.push('# TYPE nimbuz_backend_ok gauge', `nimbuz_backend_ok ${crew.trouble ? 0 : 1}`, '# TYPE nimbuz_stores_ok gauge', `nimbuz_stores_ok ${crew.storesDown?.() ? 0 : 1}`, '# TYPE nimbuz_pcs_ready gauge', `nimbuz_pcs_ready ${pcs.filter((p) => p.state === 'free' && p.takesPlayers()).length}`, ...(crew.lastScan ? ['# TYPE nimbuz_library_scanned_seconds_ago gauge', `nimbuz_library_scanned_seconds_ago ${Math.round((Date.now() - Date.parse(crew.lastScan.at)) / 1000)}`] : []));
   if (pool) {
     lines.push('# TYPE nimbuz_pool_pcs gauge', ...pool.nodes.flatMap((n) => Object.keys(pool.want).map((t) => `nimbuz_pool_pcs{node="${n.name}",tier="${t}"} ${pool.pcs.filter((p) => p.node === n.name && p.tier === t).length}`)));
     lines.push('# TYPE nimbuz_node_ok gauge', ...pool.nodes.map((n) => `nimbuz_node_ok{node="${n.name}"} ${n.ok ? 1 : 0}`));
@@ -77,7 +78,7 @@ async function main() {
     const send = (code, type, body) => r.writeHead(code, { 'content-type': type }).end(body);
     if (q.url === '/healthz') return send(stop.signal.aborted ? 503 : 200, 'text/plain', 'ok');
     if (q.url === '/metrics') return send(200, 'text/plain; version=0.0.4', metrics(crew?.list() ?? pcs, leading, pool, crew));
-    if (q.url === '/status') return send(200, 'application/json', JSON.stringify({ me, leading, engine: engine?.version ?? null, pool: pool && { nodes: pool.nodes.map((n) => ({ name: n.name, ok: n.ok })), pcs: pool.pcs.map(({ name, tier, node, up }) => ({ name, tier, node, up })), short: pool.short, trouble: pool.trouble || undefined }, library: crew && { changedAt: crew.libraryChangedAt ? new Date(crew.libraryChangedAt).toISOString() : null, lastScan: crew.lastScan, installing: crew.installing ?? false, trouble: crew.trouble || undefined }, pcs: (crew?.list() ?? pcs).map((p) => ({ name: p.name, state: p.state, trouble: p.trouble || undefined, resets: p.resets, repairs: p.repairs, lastResetSeconds: p.lastResetSeconds })) }));
+    if (q.url === '/status') return send(200, 'application/json', JSON.stringify({ me, leading, engine: engine?.version ?? null, pool: pool && { nodes: pool.nodes.map((n) => ({ name: n.name, ok: n.ok })), pcs: pool.pcs.map(({ name, tier, node, up }) => ({ name, tier, node, up })), short: pool.short, trouble: pool.trouble || undefined }, library: crew && { changedAt: crew.libraryChangedAt ? new Date(crew.libraryChangedAt).toISOString() : null, lastScan: crew.lastScan, installing: crew.installing ?? false, trouble: crew.trouble || undefined }, pcs: (crew?.list() ?? pcs).map((p) => ({ name: p.name, state: p.state, trouble: p.trouble || undefined, stores: p.storesReady ? undefined : p.cold || 'not open yet', node: p.node ?? undefined, card: p.card ?? undefined, resets: p.resets, repairs: p.repairs, lastResetSeconds: p.lastResetSeconds })) }));
     send(404, 'text/plain', 'no');
   }).listen(Number(env.PORT ?? 8080));
 

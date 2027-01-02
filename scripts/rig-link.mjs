@@ -127,7 +127,7 @@ async function startAsNew(vm) {
     await sleep(3000);
   }
 }
-const helper = async (vm, action, order) => JSON.parse((await onRig(vm, `& '${HELPER}' -Action ${action} -Vm '${vm}'${order ? ` -Order '${Buffer.from(JSON.stringify(order)).toString('base64')}'` : ''}`)).split('\n').pop());
+const helper = async (vm, action, order, more = '') => JSON.parse((await onRig(vm, `& '${HELPER}' -Action ${action} -Vm '${vm}'${order ? ` -Order '${Buffer.from(JSON.stringify(order)).toString('base64')}'` : ''}${more}`)).split('\n').pop());
 
 async function send(path, body) {
   const text = JSON.stringify(body);
@@ -192,16 +192,18 @@ const commands = {
           say(clean.clean ? 'signed out everywhere, ready for the next player' : `NOT CLEAN, kept from the next player: ${clean.left.join('; ')}`);
           wait = clean.clean ? 200 : 15_000;
         } else if (order) {
-          say(order.do === 'open' ? `open ${order.path} with ${order.launcher} (attempt ${order.attempt})` : 'close what the session opened');
+          const action = { open: 'Open', close: 'Close', reload: 'Reload' }[order.do];
+          if (!action) throw new Error(`the API asks for something this link doesn't know: ${order.do}`);
+          say(order.do === 'open' ? `open ${order.path} with ${order.launcher} (attempt ${order.attempt})` : order.do === 'reload' ? `load the store's sign-in again (${order.n})` : 'close what the session opened');
           const from = Date.now();
-          facts = await helper(vm, order.do === 'open' ? 'Open' : 'Close', order);
+          facts = await helper(vm, action, order);
           if (order.do === 'open') say(`opened in ${((Date.now() - from) / 1000).toFixed(1)} s`);
           if (facts.error) say('refused:', facts.error);
           wait = 0;
         } else if (watch) {
-          facts = await helper(vm, 'State');
-          // often enough to end the session within 20 s of the game, and to stop another one before it gets going
-          wait = facts?.program ? 1500 : 400;
+          // the PC answers when something changes, at the latest after two seconds
+          facts = await helper(vm, 'State', null, ' -Wait 2');
+          wait = 0;
         } else if (Date.now() >= nextScan) {
           nextScan = Date.now() + 3600e3;
           await scan(vm);

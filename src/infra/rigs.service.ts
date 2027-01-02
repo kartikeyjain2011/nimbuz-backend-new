@@ -9,7 +9,7 @@ import { VmPoolService } from './vm-pool.service';
 
 export type RigProvider = 'managed' | 'kubevirt' | 'fixed' | 'simulated' | 'none';
 /** A PC as the stream manager names it. `ready`: prepared, and nobody's session is being cleaned off it. */
-export type ManagedPc = { name: string; tier: 'standard' | 'performance'; ready: boolean; ip?: string; note?: string };
+export type ManagedPc = { name: string; tier: 'standard' | 'performance'; ready: boolean; ip?: string; note?: string; /** the server and the graphics card it is on */ node?: string; card?: string };
 /** A PC the manager hasn't named for this long gets no new player. */
 const UNSEEN_MS = 45_000;
 /** One that is missing from its reports for this long is gone, and the game on it with it. */
@@ -172,22 +172,23 @@ export class RigsService implements OnModuleInit {
    */
   async take(pcs: ManagedPc[], regionId: string): Promise<{ freed: string[]; busy: string[] }> {
     if (this.provider !== 'managed') throw new Error('RIG_SOURCE is not stream-manager');
-    const list = pcs.map((p) => ({ name: p.name, tier: p.tier, ready: p.ready, ip: p.ip ?? null, note: p.note?.slice(0, 300) ?? null, url: this.tokens.directUrl({ vm: p.name, region: regionId, ip: '' }) }));
+    const list = pcs.map((p) => ({ name: p.name, tier: p.tier, ready: p.ready, ip: p.ip ?? null, note: p.note?.slice(0, 300) ?? null, node: p.node ?? null, card: p.card ?? null, url: this.tokens.directUrl({ vm: p.name, region: regionId, ip: '' }) }));
     const rows = await retrying(() => this.prisma.$queryRaw<{ name: string; regionId: string; status: string; was: string | null }[]>`
-      WITH said AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(list)}::jsonb) AS x("name" text, "tier" text, "ready" boolean, "ip" text, "note" text, "url" text)),
+      WITH said AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(list)}::jsonb) AS x("name" text, "tier" text, "ready" boolean, "ip" text, "note" text, "url" text, "node" text, "card" text)),
       was AS (SELECT r."name", r."status" FROM "Rig" r WHERE r."name" IN (SELECT "name" FROM said) ORDER BY r."name" FOR NO KEY UPDATE),
       put AS (
-        INSERT INTO "Rig" AS r ("name", "regionId", "tier", "provider", "status", "publicIp", "streamUrl", "note", "seenAt")
-        SELECT said."name", ${regionId}, said."tier"::"PlanId", 'managed', (CASE WHEN said."ready" AND said."ip" IS NOT NULL THEN 'free' ELSE 'offline' END)::"RigStatus", said."ip", said."url", said."note", clock_timestamp()
+        INSERT INTO "Rig" AS r ("name", "regionId", "tier", "provider", "status", "publicIp", "streamUrl", "note", "node", "card", "seenAt")
+        SELECT said."name", ${regionId}, said."tier"::"PlanId", 'managed', (CASE WHEN said."ready" AND said."ip" IS NOT NULL THEN 'free' ELSE 'offline' END)::"RigStatus", said."ip", said."url", said."note", said."node", said."card", clock_timestamp()
         FROM said LEFT JOIN was ON was."name" = said."name" ORDER BY said."name"
         ON CONFLICT ("name") DO UPDATE SET
-          "regionId" = EXCLUDED."regionId", "tier" = EXCLUDED."tier", "provider" = 'managed', "streamUrl" = EXCLUDED."streamUrl", "publicIp" = COALESCE(EXCLUDED."publicIp", r."publicIp"), "seenAt" = clock_timestamp(),
+          "regionId" = EXCLUDED."regionId", "tier" = EXCLUDED."tier", "provider" = 'managed', "streamUrl" = EXCLUDED."streamUrl", "publicIp" = COALESCE(EXCLUDED."publicIp", r."publicIp"), "node" = COALESCE(EXCLUDED."node", r."node"), "card" = COALESCE(EXCLUDED."card", r."card"), "seenAt" = clock_timestamp(),
           "status" = CASE WHEN r."status" NOT IN ('free', 'offline') THEN r."status" WHEN EXCLUDED."status" = 'free' AND r."retryAt" > clock_timestamp() THEN 'offline' ELSE EXCLUDED."status" END,
           "statusAt" = CASE WHEN r."status" NOT IN ('free', 'offline') OR r."status" = EXCLUDED."status" OR (EXCLUDED."status" = 'free' AND r."retryAt" > clock_timestamp()) THEN r."statusAt" ELSE clock_timestamp() END,
           "note" = CASE WHEN r."retryAt" > clock_timestamp() OR r."status" = 'releasing' THEN r."note" ELSE EXCLUDED."note" END,
           "retryAt" = CASE WHEN r."retryAt" > clock_timestamp() THEN r."retryAt" END, "updatedAt" = clock_timestamp()
         -- nothing new is written down three times a minute, not every few seconds
         WHERE r."seenAt" IS NULL OR r."seenAt" < clock_timestamp() - interval '15 seconds' OR r."provider" <> 'managed' OR r."tier" <> EXCLUDED."tier" OR r."streamUrl" IS DISTINCT FROM EXCLUDED."streamUrl" OR r."publicIp" IS DISTINCT FROM COALESCE(EXCLUDED."publicIp", r."publicIp")
+          OR r."node" IS DISTINCT FROM COALESCE(EXCLUDED."node", r."node") OR r."card" IS DISTINCT FROM COALESCE(EXCLUDED."card", r."card")
           OR (r."status" IN ('free', 'offline') AND r."status" <> EXCLUDED."status")
         RETURNING r."name", r."status"::text AS status)
       SELECT said."name", ${regionId}::text AS "regionId", COALESCE(put.status, was."status"::text) AS status, was."status"::text AS was

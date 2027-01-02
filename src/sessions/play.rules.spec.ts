@@ -38,6 +38,36 @@ describe('who gets a machine', () => {
   });
 });
 
+describe('players are spread over servers and graphics cards', () => {
+  const at = (name: string, node: string, card: string, tier: FreeRig['tier'] = 'standard'): FreeRig => ({ name, tier, node, card });
+  const loads = [
+    { node: 'n1', card: '16', players: 2 },
+    { node: 'n1', card: '38', players: 1 },
+    { node: 'n2', card: '16', players: 1 },
+  ];
+  const rigFor = (rigs: FreeRig[], who = [main('a')]) => assign(who, rigs, plenty, loads).map((t) => t.rig);
+
+  it('takes the card with the fewest players, then the server with the fewest, then the longest free', () => {
+    // the same card number on two servers is two cards
+    expect(rigFor([at('busy', 'n1', '16'), at('one', 'n2', '16'), at('none', 'n1', '82')])).toEqual(['none']);
+    expect(rigFor([at('full-server', 'n1', '82'), at('quiet-server', 'n2', '82')])).toEqual(['quiet-server']);
+    expect(rigFor([at('longest', 'n3', '16'), at('later', 'n3', '38')])).toEqual(['longest']);
+  });
+
+  it('counts the players it has just placed, so four at once get four cards', () => {
+    const rigs = ['16', '38', '82', 'ac'].flatMap((card) => [1, 2, 3].map((i) => at(`n3-${card}-${i}`, 'n3', card)));
+    const got = rigFor(rigs, ['a', 'b', 'c', 'd', 'e'].map((x) => main(x)));
+    expect(new Set(got.slice(0, 4).map((r) => r.split('-')[1])).size).toBe(4);
+    expect(new Set(got).size).toBe(5);
+  });
+
+  it('still gives the smaller size first, and works without knowing where a PC is', () => {
+    expect(rigFor([at('big-idle', 'n3', 'ac', 'performance'), at('small-busy', 'n1', '16')])).toEqual(['small-busy']);
+    expect(rigFor([small('unknown'), at('busy', 'n1', '16')])).toEqual(['unknown']);
+    expect(assign([main('a')], [small('r1'), small('r2')], plenty)).toEqual([{ id: 'a', rig: 'r1' }]);
+  });
+});
+
 describe('one player per game', () => {
   const rigs = [big('r1'), big('r2'), big('r3')];
   const rule = { ...plenty, onePerGame: true };

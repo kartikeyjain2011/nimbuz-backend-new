@@ -42,6 +42,7 @@ export type ActivityType =
   | 'launch.closed'
   | 'launch.failed'
   | 'launch.blocked'
+  | 'launch.reloaded'
   | 'seat.broken'
   | 'store.linked'
   | 'store.unlinked'

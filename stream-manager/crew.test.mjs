@@ -93,7 +93,7 @@ test('an empty PC that is wanted fresh is started as new, unless a player was fa
     const kube = {
       namespace: 'g', vm: async () => ({ spec: { runStrategy: 'Always', template: { metadata: { labels: { 'nimbuz.com/temp-disk': 'true' } } } } }), vmi: async () => ({ metadata: { uid: `u${n}` }, status: { phase: 'Running' } }),
       podOf: async () => ({ name: `l${n}`, uid: `u${n}`, notes: {}, ip: `10.0.0.${n}`, startedAt: n }), annotatePod: async () => {}, deleteVmi: async (v) => { deleted.push(v); n++; },
-      exec: async (_p, _c, _x, input) => { const s = Buffer.from(JSON.parse(/'(\{"execute".*\})'/.exec(input)[1]).arguments['input-data'], 'base64').toString(); const out = s.includes('NimbuzSeat -ErrorAction') ? 'in' : s.includes('-Action Ready') ? '{"ready":false,"address":true,"epic":1,"ubisoft":1,"ea":1,"problems":["Epic: x isn\'t there"]}' : 'none'; return out; },
+      exec: async (_p, _c, _x, input) => { const s = Buffer.from(JSON.parse(/'(\{"execute".*\})'/.exec(input)[1]).arguments['input-data'], 'base64').toString(); const out = s.includes('NimbuzSeat -ErrorAction') ? 'in' : s.includes('-Action Ready') ? '{"ready":false,"address":true,"epic":1,"ubisoft":1,"ea":1,"problems":["Epic: x isn\'t there"]}' : s.includes('-Action Warm') ? '{"warm":true,"why":""}' : 'none'; return out; },
     };
     kube.exec = ((inner) => async (...a) => inner(...a))(kube.exec);
     const said = [];
@@ -115,5 +115,47 @@ test('a PC without a secret for its passes is never used', async () => {
 });
 
 test('metrics say whether the backend answers and how many PCs are ready', () => {
-  assert.match(metrics([still('a'), still('b', { state: 'resetting' })], true, null, { trouble: '', lastScan: null }), /nimbuz_backend_ok 1\n# TYPE nimbuz_pcs_ready gauge\nnimbuz_pcs_ready 1\n/);
+  const text = metrics([still('a', { storesReady: true }), still('b', { state: 'resetting' })], true, null, { trouble: '', lastScan: null, storesDown: () => false });
+  assert.match(text, /nimbuz_backend_ok 1\n# TYPE nimbuz_stores_ok gauge\nnimbuz_stores_ok 1\n# TYPE nimbuz_pcs_ready gauge\nnimbuz_pcs_ready 1\n/);
+  assert.match(text, /nimbuz_pc_stores_ready\{pc="a"\} 1/);
+});
+
+const cold = (minutes, o = {}) => ({ cold: 'epic did not get to the sign-in', coldFor: () => minutes * MIN, ...o });
+
+test('a PC whose store does not open is started as new, three at a time and not again and again', async () => {
+  let t = 0;
+  const pcs = Array.from({ length: 20 }, (_, i) => still(`p${i}`, i < 4 ? cold(5) : cold(0))), { c } = crew({ pcs, now: () => t });
+  const fresh = () => pcs.filter((p) => p.wants === 'fresh').map((p) => p.name);
+  await c.turn(signal);
+  assert.deepEqual(fresh(), ['p0', 'p1', 'p2']);
+  for (const p of pcs) p.wants = null; // they did it, and it didn't help
+  await c.turn(signal);
+  assert.deepEqual(fresh(), ['p3']);
+  pcs[3].wants = null;
+  await c.turn(signal);
+  assert.deepEqual(fresh(), []);
+  t += 13 * MIN;
+  await c.turn(signal);
+  assert.equal(fresh().length, 3);
+  // one that has just been opened, or that somebody plays on, is left alone
+  const { c: d } = crew({ pcs: [still('a', cold(3)), still('b', cold(9, { state: 'playing' }))] });
+  await d.turn(signal);
+  assert.deepEqual(d.list().map((p) => p.wants), [null, null]);
+});
+
+test("when many PCs can't open a store it is the store: they stay in use and none is started as new", async () => {
+  const said = [], pcs = Array.from({ length: 20 }, (_, i) => still(`p${i}`, cold(i < 9 ? 30 : 0))), { c } = crew({ pcs });
+  c.log = (m) => said.push(m);
+  await c.turn(signal);
+  assert.equal(c.storesDown(), true);
+  assert.deepEqual(pcs.filter((p) => p.wants).length, 0);
+  assert.deepEqual([pcs[0].anyway(), said.length, /9 of 20 PCs/.test(said[0])], [true, 1, true]);
+  for (const p of pcs) p.coldFor = () => 0;
+  assert.equal(c.storesDown(), false);
+});
+
+test('tells the backend where a PC is and why it is not ready', async () => {
+  const { c, said } = crew({ pcs: [still('a', { node: 'n1', card: '0000:38' }), still('b', { cold: 'steam did not get to the sign-in', takesPlayers: () => false })] });
+  await c.turn(signal);
+  assert.deepEqual(said[0][1].pcs, [{ name: 'a', tier: 'standard', ready: true, ip: '10.244.1.1', node: 'n1', card: '0000:38' }, { name: 'b', tier: 'standard', ready: false, ip: '10.244.1.1', note: 'steam did not get to the sign-in' }]);
 });

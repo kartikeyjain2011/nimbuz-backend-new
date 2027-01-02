@@ -91,12 +91,12 @@ export class SessionsService {
   /** Everything or nothing: the turn is used, the machine is theirs, the trial pass is claimed and the session exists. */
   private async takeTurn(tx: Tx, userId: string, queueId: string, opts: StartOptions, deviceId?: string) {
     await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
-    const [turn] = await tx.$queryRaw<{ gameSlug: string; regionId: string; plan: PlanId; kind: string; trialPassId: string | null; createdAt: Date; now: Date; name: string; publicIp: string | null; streamUrl: string | null }[]>`
+    const [turn] = await tx.$queryRaw<{ gameSlug: string; regionId: string; plan: PlanId; kind: string; trialPassId: string | null; createdAt: Date; now: Date; name: string; publicIp: string | null; streamUrl: string | null; node: string | null; card: string | null }[]>`
       WITH turn AS (
         UPDATE "QueueEntry" SET "status" = 'started', "endReason" = 'started', "endedAt" = GREATEST(clock_timestamp(), "createdAt"), "updatedAt" = clock_timestamp()
         WHERE "id" = ${queueId} AND "userId" = ${userId} AND "status" = 'ready' AND "readyExpiresAt" > clock_timestamp()
         RETURNING "id", "gameSlug", "regionId", "plan", "kind", "trialPassId", "createdAt", "endedAt" AS now)
-      SELECT turn.*, r."name", r."publicIp", r."streamUrl" FROM turn JOIN "Rig" r ON r."queueEntryId" = turn."id" FOR NO KEY UPDATE OF r`;
+      SELECT turn.*, r."name", r."publicIp", r."streamUrl", r."node", r."card" FROM turn JOIN "Rig" r ON r."queueEntryId" = turn."id" FOR NO KEY UPDATE OF r`;
     if (!turn) throw new TurnGone();
     const { now, plan, trialPassId } = turn;
     const rig = { name: turn.name, regionId: turn.regionId, publicIp: turn.publicIp, streamUrl: turn.streamUrl };
@@ -120,6 +120,7 @@ export class SessionsService {
         rigReadyAt: up ? now : null,
         vmName: rig.name,
         ...(up && this.rigs.address(rig)),
+        ...(turn.node && { vmNode: turn.node, vmCard: turn.card }),
         deviceId,
         trialPassId,
       },
@@ -128,7 +129,7 @@ export class SessionsService {
     const about = { userId, regionId: turn.regionId, queueEntryId: queueId, sessionId: s.id, trialPassId, rigName: rig.name, gameSlug: s.gameSlug };
     const events: NewActivity[] = [
       { type: 'queue.started', ...about, data: { line: turn.kind } },
-      { type: 'session.created', ...about, data: { game: s.gameSlug, plan, resolution: s.resolution, fps: s.fps, launcher: s.launcher } },
+      { type: 'session.created', ...about, data: { game: s.gameSlug, plan, resolution: s.resolution, fps: s.fps, launcher: s.launcher, node: s.vmNode, card: s.vmCard } },
     ];
     if (trialPassId) {
       // bought in time and waiting since: a pass that runs out in line still counts

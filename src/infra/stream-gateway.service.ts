@@ -9,8 +9,8 @@ import { StreamPassService } from './stream-pass.service';
 
 const PORT = 8443;
 const CONNECT_MS = 6_000;
-/** How often the sessions of the players connected here are looked at. */
-const LOOK_MS = 500;
+/** How often the sessions of the players connected here are looked at: the player sees the end of a session this much later. */
+const LOOK_MS = 200;
 const ROUTE = /^\/v1\/stream\/([a-z0-9][a-z0-9.-]{0,199})$/;
 /** What the PC needs of the browser's request. Nothing else is passed on. */
 const PASS_ON = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol', 'origin', 'user-agent'];

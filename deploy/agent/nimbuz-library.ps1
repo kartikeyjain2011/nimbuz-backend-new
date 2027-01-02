@@ -11,6 +11,8 @@
   -Action Open       open a game (-Order: base64 of the API's order); returns at once. The same order twice opens it once
   -Action State      print what can be seen of the game that was opened
   -Action Close      close what Open started, and only that (-Order)
+  -Action Reload     the sign-in of the store once more, with a new page (-Order). Only while nobody has signed in yet
+  -Action Warm       on a free machine: Steam and Epic wait at their sign-in. Says for each of them whether it really got there
   -Action Install    run by itself from now on: scan every hour, ask the API for orders (-Api, -Secret)
   -Action Uninstall  remove the task, the settings and the folder's state again
   -Action SeatOn     lock the player's account down: NimbuzSeat.exe instead of the desktop. Holds from their next sign-in
@@ -27,14 +29,14 @@
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('Scan', 'Open', 'State', 'Close', 'Clean', 'SignIns', 'Run', 'Install', 'Uninstall', 'SeatOn', 'SeatOff', 'Programs', 'Prepare', 'Warm', 'Ready')][string]$Action = 'Scan',
+  [ValidateSet('Scan', 'Open', 'State', 'Close', 'Clean', 'SignIns', 'Run', 'Install', 'Uninstall', 'SeatOn', 'SeatOff', 'Programs', 'Prepare', 'Warm', 'Ready', 'Reload')][string]$Action = 'Scan',
   [string]$Order = '',
   [string]$Api = '',
   [string]$Secret = '',
   [string]$Vm = $env:COMPUTERNAME,
   [string]$Serial = 'NIMBUSGAME',
   [switch]$Once,
-  # State: while the game runs, answer when it ends, or after this many seconds
+  # State: answer when something changes (the game or the store is closed, somebody signed in), at the latest after this many seconds
   [int]$Wait = 0
 )
 
@@ -55,7 +57,6 @@ $ProgramsFile = Join-Path $StateDir 'programs.json'
 $SteamFiles = @()
 
 # Programs of each launcher. Used to tell whether it is up, and to close it again when we were the ones who opened it.
-$WarmFile = Join-Path $StateDir 'warm.txt'
 $LauncherPrograms = @{
   steam   = @('steam.exe', 'steamwebhelper.exe')
   epic    = @('EpicGamesLauncher.exe', 'EpicWebHelper.exe')
@@ -397,10 +398,44 @@ function Get-Player {
   [pscustomobject]@{ name = $name; sid = (New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier]).Value }
 }
 
-function Get-Programs { @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, ExecutablePath, CreationDate, SessionId) }
+# Is this program really there? One that is ending can stay in Windows' list for ever, with a single thread that waits for the others
+function Test-There([int]$Id) { $p = Get-Process -Id $Id -ErrorAction SilentlyContinue; if (-not $p) { return $false }; try { return -not $p.HasExited } catch { return $true } }
+function Get-Programs { @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, ExecutablePath, CreationDate, SessionId, ThreadCount | Where-Object { $_.ThreadCount -gt 1 -or (Test-There $_.ProcessId) }) }
+# Ends programs, and returns the ids of those that are still there. Epic's own services library sometimes ends the launcher within its
+# first second and then hangs while ending (16 PCs on 2 January 2027). Windows doesn't stop such a program a second time, and for a
+# new launcher it is in the way; but its last thread can be ended, and then it is gone
+function Stop-Programs([int[]]$Ids, [int]$Wait = 1500) {
+  $left = @($Ids | Where-Object { $_ }); foreach ($id in $left) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+  foreach ($round in 1, 2) {
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) { $left = @($left | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }); if (-not $left.Count -or $w.ElapsedMilliseconds -ge $Wait) { break }; Start-Sleep -Milliseconds 40 }
+    if (-not $left.Count -or $round -eq 2) { return $left }
+    if (-not ('NimbuzEnd' -as [type])) {
+      Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class NimbuzEnd { [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint a, bool i, int t); [DllImport("kernel32.dll")] static extern bool TerminateThread(IntPtr h, uint c); [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h); public static void Thread(int id) { IntPtr h = OpenThread(1, false, id); if (h != IntPtr.Zero) { TerminateThread(h, 1); CloseHandle(h); } } }'
+    }
+    foreach ($id in $left) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p -and -not (Test-There $id)) { Write-Note "$($p.ProcessName) hung while ending, since $($p.StartTime.ToString('dd.MM. HH:mm:ss')): ended for good"; foreach ($t in $p.Threads) { [NimbuzEnd]::Thread($t.Id) } } }
+  }
+}
+# All programs of a launcher, also the ones that hang while ending
+function Get-StoreIds([string]$Launcher) { @($LauncherPrograms[$Launcher] | ForEach-Object { Get-Process -Name ($_ -replace '\.exe$', '') -ErrorAction SilentlyContinue } | Where-Object { $_.SessionId -ne 0 } | ForEach-Object { [int]$_.Id }) }
 function Select-Game($Programs, [string]$Folder) {
   $root = $Folder.TrimEnd('\') + '\'
   @($Programs | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and $_.ExecutablePath -notmatch $Helpers })
+}
+
+# Rockstar's games come with a small program that starts Rockstar's launcher and goes again (PlayRDR2.exe, PlayGTAV.exe). It isn't the
+# game yet. Taken for it, its going looked like "the game was closed", and the session ended while the player still had to sign in there
+# (Red Dead Redemption 2, 2 January 2027)
+function Select-Running($Programs, [string]$Folder) {
+  $all = @(Select-Game $Programs $Folder)
+  if ($all.Count -and (Test-Path -LiteralPath (Join-Path $Folder 'title.rgl'))) { $all = @($all | Where-Object { $_.Name -notmatch '^Play\w+\.exe$' }) }
+  return $all
+}
+# A second store that a game hands over to, when it is open: the EA app, Ubisoft Connect, Rockstar's launcher
+function Get-SecondStore([string]$First, $Programs) {
+  if ($First -ne 'ea' -and @($Programs | Where-Object { $_.Name -eq 'EADesktop.exe' }).Count) { return 'ea' }
+  if ($First -ne 'ubisoft' -and @($Programs | Where-Object { $_.Name -in 'upc.exe', 'UbisoftConnect.exe' }).Count) { return 'ubisoft' }
+  if (@($Programs | Where-Object { $_.SessionId -ne 0 -and $_.ExecutablePath -match '\\Rockstar Games\\Launcher\\(Launcher|LauncherPatcher)\.exe$' }).Count) { return 'rockstar' }
 }
 
 # The launcher's own record has to be on this library, in the folder the order names
@@ -453,6 +488,48 @@ function Start-AsPlayer($Player, [string]$Exe, [string]$Arguments) {
   Start-ScheduledTask -TaskName $OpenTask
 }
 
+# The launcher's program itself, the one that started last: Epic starts a first one that only makes way for the second
+function Get-StoreMain([string]$Launcher, $Programs) { $Programs | Where-Object { $_.Name -eq $LauncherPrograms[$Launcher][0] -and $_.SessionId -ne 0 } | Sort-Object CreationDate -Descending | Select-Object -First 1 }
+# Does it show its sign-in? Its own log says so. Should a new version word that differently: one that has been there for half a minute
+# with the programs that draw its pages counts as well. A dead one has none of them
+function Test-AtSignIn([string]$Launcher, $Player, $Programs) {
+  $main = Get-StoreMain $Launcher $Programs; if (-not $main) { return $false }
+  $pages = @($Programs | Where-Object { $_.Name -eq $LauncherPrograms[$Launcher][1] }).Count; if (-not $pages) { return $false }
+  $text = if ($Launcher -eq 'epic') { Read-EpicLog $Player $main } else { Read-SteamSince $main.CreationDate 'console_log.txt' }
+  return [string]$text -match 'SignInRouter\]\s+Navigation Complete|login window painted' -or ($pages -ge 3 -and ((Get-Date) - $main.CreationDate).TotalSeconds -ge 30)
+}
+# Opens launchers and stays until each of them shows its sign-in. One that dies on the way or gets stuck is opened again. Returns those
+# that didn't get there
+function Open-Stores([string[]]$Ids, $Player, [int]$Seconds = 25, [int]$Tries = 3) {
+  $failed = @(); $open = @{}; foreach ($id in $Ids) { $open[$id] = @{ try = 0; gone = $null; clock = $null } }
+  while ($open.Count) {
+    foreach ($id in @($open.Keys)) {
+      $x = $open[$id]; if ($x.clock) { continue }
+      if ($x.try -ge $Tries) { Write-Note "$id did not get to its sign-in in $Tries tries"; $failed += $id; $open.Remove($id); continue }
+      $x.try++; $x.gone = $null; Start-AsPlayer $Player (Get-LinkHandler $id).exe $(if ($id -eq 'epic') { $EpicSpeaks } else { $null }); $x.clock = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 400
+    }
+    if (-not $open.Count) { break }
+    Start-Sleep -Milliseconds 250; $programs = Get-Programs
+    foreach ($id in @($open.Keys)) {
+      $x = $open[$id]; if (Test-AtSignIn $id $Player $programs) { if ($x.try -gt 1) { Write-Note "$id is at its sign-in, at try $($x.try)" }; $open.Remove($id); continue }
+      # Epic is gone for two seconds between its first start and its second. One that is still listed but has ended hangs, and won't come
+      if (Get-StoreMain $id $programs) { $x.gone = $null } elseif (-not $x.gone) { $x.gone = Get-Date }
+      $hangs = $x.gone -and ((Get-Date) - $x.gone).TotalSeconds -ge 1 -and @(Get-StoreIds $id | Where-Object { -not (Test-There $_) }).Count
+      if ($hangs -or ($x.gone -and ((Get-Date) - $x.gone).TotalSeconds -ge 4) -or $x.clock.Elapsed.TotalSeconds -ge $Seconds) { [void](Stop-Programs (Get-StoreIds $id)); $x.clock = $null }
+    }
+  }
+  return $failed
+}
+# The page a launcher has open belongs to the moment it was loaded: Epic's check for robots starts then, not when somebody types. So
+# nobody gets one that is older than this (minutes)
+$PageMinutes = 2
+# Nothing of a page stays: its cookies and its cache go with the launcher. Only while nobody is signed in
+function Close-Store([string]$Launcher, $Player) {
+  $stuck = @(Stop-Programs (Get-StoreIds $Launcher)); $roots = Get-SignInRoots $Player
+  foreach ($path in $(if ($Launcher -eq 'epic') { '{local}\EpicGamesLauncher\Saved\webcache*' } elseif ($Launcher -eq 'steam') { '{local}\Steam\htmlcache' })) { Get-Item -Path ($path -replace '^\{local\}', $roots.local.Replace('$', '$$')) -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+  return -not $stuck.Count
+}
+
 function Invoke-Open($O) {
   $answer = [ordered]@{ id = [string]$O.id; attempt = [int]$O.attempt }
   $refuse = { param($why) $answer.error = $why; Write-State ([ordered]@{ id = $answer.id; attempt = $answer.attempt; error = $why }); return $answer }
@@ -490,7 +567,6 @@ function Invoke-Open($O) {
   # the other launchers that were waiting at their sign-in go; the picked one is used as it is
   if (-not $same) {
     foreach ($id in $LauncherPrograms.Keys) { if ($id -ne $O.launcher) { $programs | Where-Object { $LauncherPrograms[$id] -contains $_.Name -and $_.SessionId -ne 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } }
-    Remove-Item -LiteralPath $WarmFile -Force -ErrorAction SilentlyContinue
   }
   $running = @(Select-Game $programs $folder)
   # what was there before us is the player's own and stays
@@ -505,14 +581,41 @@ function Invoke-Open($O) {
     productId = [string]$O.productId; namespace = [string]$O.namespace; appName = [string]$O.appName
   }
   $title = Split-Path $folder -Leaf
-  Set-Screen $(if ($wait) { 'Sign in to your own account. Your time starts with the game.' } else { "Starting $title" }) $handler.exe $folder
+  $fresh = $mine.waits -and (Test-FreshPage ([string]$O.launcher) $player $programs)
+  # an old page goes before the black screen hears of this session: it ends the session when the store's window goes
+  if ($mine.waits -and -not $fresh) { [void](Close-Store ([string]$O.launcher) $player) }
+  Set-Screen $(if ($wait) { $SignInText } else { "Starting $title" }) $handler.exe $folder
   Write-State $mine
   if ($mine.waits) {
-    if (-not @($programs | Where-Object { $LauncherPrograms[[string]$O.launcher] -contains $_.Name }).Count) { Start-AsPlayer $player $handler.exe $(if ($O.launcher -eq 'epic') { $EpicSpeaks } else { $null }) }
+    if (-not $fresh) { [void](Open-Stores @([string]$O.launcher) $player) }
   } elseif (-not $running.Count) {
     Start-AsPlayer $player $handler.exe $arguments
   }
   return Get-Facts  # a launcher that waited at its sign-in is seen at once
+}
+$SignInText = 'Sign in to your own account. Your time starts with the game.'
+# Is the store at its sign-in, with a page that isn't old? Steam draws its sign-in itself and renews it
+function Test-FreshPage([string]$Launcher, $Player, $Programs) {
+  if (-not (Test-AtSignIn $Launcher $Player $Programs)) { return $false }
+  return $Launcher -ne 'epic' -or ((Get-Date) - (Get-StoreMain $Launcher $Programs).CreationDate).TotalMinutes -lt $PageMinutes
+}
+# "Load the sign-in again": the player asked for it, or Epic told them to. The same session, the same clock. Never with somebody signed
+# in, and never with a game running
+function Invoke-Reload($O) {
+  $s = Read-State
+  if (-not $s -or $s.id -ne [string]$O.id -or [int]$s.attempt -ne [int]$O.attempt -or (Get-Prop $s 'error') -or (Get-Prop $s 'cleaned')) { return Get-Facts }
+  if ([int](Get-Prop $s 'reloads') -ge [int]$O.n) { return Get-Facts }  # was done already
+  $mark = { param($name, $value) Add-Member -InputObject $s -NotePropertyName $name -NotePropertyValue $value -Force }
+  $player = Get-Player; $programs = Get-Programs; $handler = Get-LinkHandler ([string]$s.launcher)
+  if ((Get-Prop $s 'waits') -and -not (Get-Prop $s 'wasIn') -and $player -and $handler -and (Test-SignedIn $s.launcher $player $programs 0) -ne $true -and -not @(Select-Game $programs $s.folder).Count) {
+    [void](Close-Store $s.launcher $player)
+    # as if it had never been open: otherwise its going would count as "the player closed the store"
+    & $mark 'wasUp' $false; & $mark 'goneAt' $null; & $mark 'outAt' $null; & $mark 'reloads' ([int]$O.n); Write-State $s
+    Set-Screen $SignInText $handler.exe $s.folder  # the black screen forgets the old window as well
+    $left = @(Open-Stores @([string]$s.launcher) $player)
+    Write-Note "the sign-in of $($s.launcher) was loaded again ($($O.n))$(if ($left.Count) { ', but it did not come' })"
+  } else { & $mark 'reloads' ([int]$O.n); Write-State $s }
+  return Get-Facts
 }
 
 # ── What can be seen of it ───────────────────────────────────────────────────────────────────────────────────────────
@@ -841,10 +944,11 @@ function Get-SteamVerdict([string]$Text, [string]$App) {
   if (@($steps | Where-Object { $_ -match 'failed with AppError_5\b' }).Count -or $Text -match "steam://store/$id\b") { return $false }
   return $null
 }
-function Read-SteamLog($State, [string]$Name = 'console_log.txt') {
+function Read-SteamLog($State, [string]$Name = 'console_log.txt') { Read-SteamSince ([DateTime]::Parse([string]$State.openedAt, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()) $Name }
+function Read-SteamSince([DateTime]$From, [string]$Name) {
   $log = "${env:ProgramFiles(x86)}\Steam\logs\$Name"
   if (-not (Test-Path -LiteralPath $log)) { return '' }
-  $since = [DateTime]::Parse([string]$State.openedAt, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+  $since = $From.ToString('yyyy-MM-dd HH:mm:ss')
   $file = New-Object IO.StreamReader ([IO.File]::Open($log, 'Open', 'Read', 'ReadWrite, Delete'))
   try { if ($file.BaseStream.Length -gt 200000) { [void]$file.BaseStream.Seek(-200000, 'End') }; $text = $file.ReadToEnd() } finally { $file.Dispose() }
   # every line starts with its time; only those of this session
@@ -931,19 +1035,52 @@ function Stop-Others($State, $Programs, $SignedIn) {
   }
 }
 
-# While the game runs there is nothing to say. Waits for its end instead of being asked again and again, so that the end is known
-# at once. When that was is written down here: the last look may be seconds old
-function Wait-End([int]$Seconds) {
+# Nothing to say while nothing changes: the PC looks by itself, some times a second, and answers at the moment something happens, at the
+# latest after $Seconds. So the end of a game or of a store is known at once, and a game doesn't share its processors with somebody who
+# asks all the time. What ends the wait: the game or the store is gone, somebody signed in, a program starts that wasn't there, the
+# black screen is gone, Windows wrote the program rules again, or the one who asked has something to say (wake.txt)
+$WakeFile = Join-Path $StateDir 'wake.txt'
+function Wait-Change([int]$Seconds) {
   $s = Read-State
-  if (-not $s -or -not (Get-Prop $s 'folder') -or -not (Get-Prop $s 'lastSeenAt')) { return }
-  $game = Select-Game (Get-Programs) $s.folder | Sort-Object CreationDate | Select-Object -First 1
-  if (-not $game) { return }
-  for ($i = 0; $i -lt $Seconds * 8; $i++) {
-    if (-not (Get-Process -Id $game.ProcessId -ErrorAction SilentlyContinue)) {
-      $s.lastSeenAt = [DateTime]::UtcNow.ToString('o'); Write-State $s
+  if (-not $s -or -not (Get-Prop $s 'folder') -or (Get-Prop $s 'cleaned') -or (Get-Prop $s 'error')) { return }
+  $w = [Diagnostics.Stopwatch]::StartNew(); $programs = Get-Programs
+  $known = @{}; foreach ($p in $programs) { $known[[int]$p.ProcessId] = $true }
+  $shell = @($programs | Where-Object { $_.ExecutablePath -eq $SeatExe } | ForEach-Object { [int]$_.ProcessId }) + 0 | Select-Object -First 1
+  $written = { -join ($RuleKinds | ForEach-Object { [IO.File]::GetLastWriteTimeUtc((Get-RulePath $_)).Ticks }) }; $rules = & $written
+  $news = {
+    if (Test-Path -LiteralPath $WakeFile) { Remove-Item -LiteralPath $WakeFile -Force -ErrorAction SilentlyContinue; return $true }
+    if (($shell -and -not (Test-There $shell)) -or (& $written) -ne $rules) { return $true }
+    foreach ($p in [Diagnostics.Process]::GetProcesses()) { if ($p.SessionId -ne 0 -and -not $known.ContainsKey($p.Id)) { return $true } }
+    return $false
+  }
+  if (Get-Prop $s 'lastSeenAt') {
+    $game = Select-Running $programs $s.folder | Sort-Object CreationDate | Select-Object -First 1; $back = 900
+    if ($game) {
+      for ($i = 1; Test-There $game.ProcessId; $i++) { if ($w.ElapsedMilliseconds -ge $Seconds * 1000 -or ($i % 5 -eq 0 -and (& $news))) { return }; Start-Sleep -Milliseconds 100 }
+      $s.lastSeenAt = [DateTime]::UtcNow.ToString('o'); Write-State $s; $back = 1500  # the last look may be seconds old
+    }
+    # one that opens itself again to apply a setting is back in a moment: some new program, and then it is looked at whether it's the game
+    $w.Restart()
+    while ($w.ElapsedMilliseconds -lt $back) {
+      Start-Sleep -Milliseconds 50; $new = @([Diagnostics.Process]::GetProcesses() | Where-Object { -not $known.ContainsKey($_.Id) } | ForEach-Object { $_.Id })
+      if ($new.Count) { if (@(Select-Running (Get-Programs) $s.folder).Count) { return }; foreach ($id in $new) { $known[$id] = $true } }
+    }
+    return
+  }
+  # between the sign-in and the game the store may ask something, and only its own log says so: looked at every two seconds
+  if (-not (Get-Prop $s 'waits')) { $Seconds = [Math]::Min($Seconds, 2) }
+  $names = @($LauncherPrograms[[string]$s.launcher] | ForEach-Object { $_ -replace '\.exe$', '' }); $main = @($programs | Where-Object { $LauncherPrograms[[string]$s.launcher] -contains $_.Name } | Sort-Object CreationDate | ForEach-Object { [int]$_.ProcessId }) + 0 | Select-Object -First 1
+  $up = { ($main -and (Test-There $main)) -or [bool]@(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { try { -not $_.HasExited } catch { $true } }).Count }
+  $player = Get-Player; $wasIn = [bool](Get-Prop $s 'wasIn'); $in = Test-SignedIn $s.launcher $player $programs 0 $wasIn
+  for ($i = 1; $w.ElapsedMilliseconds -lt $Seconds * 1000; $i++) {
+    Start-Sleep -Milliseconds 100
+    if ((Get-Prop $s 'wasUp') -and -not (& $up)) {
+      # closed. One that only starts itself again is back in a moment
+      if (-not (Get-Prop $s 'goneAt')) { Add-Member -InputObject $s -NotePropertyName goneAt -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force; Write-State $s }
+      $w.Restart(); while ($w.ElapsedMilliseconds -lt 600 -and -not (& $up)) { Start-Sleep -Milliseconds 60 }
       return
     }
-    Start-Sleep -Milliseconds 125
+    if ($i % 3 -eq 0 -and ((Test-SignedIn $s.launcher $player $programs 0 $wasIn) -ne $in -or (& $news))) { return }
   }
 }
 
@@ -951,7 +1088,7 @@ function Get-Facts {
   $s = Read-State
   if (-not $s) { return $null }
   # owned: null = the store hasn't said yet. It has to be there from the start: strict mode stops at a value that isn't
-  $facts = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; owned = $null }
+  $facts = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; owned = $null; reloads = [int](Get-Prop $s 'reloads') }
   if (Get-Prop $s 'error') { $facts.error = [string]$s.error; return $facts }
   if (Get-Prop $s 'cleaned') { $facts.cleaned = $true; return $facts }
 
@@ -1058,12 +1195,12 @@ function Get-Facts {
   $stopped = @(Stop-Others $s $programs $facts.signedIn | Select-Object -Unique)
   if ($stopped.Count) { $facts.blocked = $stopped; Start-Sleep -Milliseconds 300; $programs = Get-Programs }
   # some games hand over to a second store (Battlefield on Steam: the EA app), and that one wants its own sign-in
-  $game = @(Select-Game $programs $s.folder).Count -gt 0
+  $game = @(Select-Running $programs $s.folder).Count -gt 0
   if (-not $game -and -not (Get-Prop $s 'waits') -and $facts.signedIn -ne $false) {
-    $second = @('ea', 'ubisoft') | Where-Object { $_ -ne $s.launcher } | Where-Object { $names = $LauncherPrograms[$_]; @($programs | Where-Object { $names[0] -eq $_.Name -or ($names -contains 'UbisoftConnect.exe' -and $_.Name -eq 'UbisoftConnect.exe') }).Count } | Select-Object -First 1
+    $second = Get-SecondStore $s.launcher $programs
     if ($second) {
       $facts.second = $second; $facts.asks = 'account'
-      if ((Get-Prop $s 'second') -ne $second) { Add-Member -InputObject $s -NotePropertyName second -NotePropertyValue $second -Force; Set-Screen 'One more sign-in for this game.' (Get-LinkHandler $second).exe $s.folder }
+      if ((Get-Prop $s 'second') -ne $second) { Add-Member -InputObject $s -NotePropertyName second -NotePropertyValue $second -Force; $its = Get-LinkHandler $second; Set-Screen 'One more sign-in for this game.' $(if ($its) { $its.exe } else { '' }) $s.folder }
       Add-Member -InputObject $s -NotePropertyName secondAt -NotePropertyValue $now.ToString('o') -Force; Write-State $s
     } elseif (Get-Prop $s 'second') {
       $facts.second = [string]$s.second
@@ -1071,7 +1208,7 @@ function Get-Facts {
     }
   }
   # the longest-running program is the game; a crash or update window next to it is not
-  $game = Select-Game $programs $s.folder | Sort-Object CreationDate | Select-Object -First 1
+  $game = Select-Running $programs $s.folder | Sort-Object CreationDate | Select-Object -First 1
   if ($game) {
     $facts.program = $game.ExecutablePath.Substring(3)
     $facts.byLauncher = Test-ByLauncher $programs $game
@@ -1081,8 +1218,8 @@ function Get-Facts {
     Write-State $s
   } else {
     # some other game: started by mistake, or by someone at the machine
-    $root = $s.folder.Substring(0, 3)
-    $other = $programs | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and $_.ExecutablePath -notmatch $Helpers -and $_.ExecutablePath -notmatch '\\Steamworks Shared\\' } | Sort-Object CreationDate -Descending | Select-Object -First 1
+    $root = $s.folder.Substring(0, 3); $own = $s.folder.TrimEnd('\') + '\'
+    $other = $programs | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and -not $_.ExecutablePath.StartsWith($own, [StringComparison]::OrdinalIgnoreCase) -and $_.ExecutablePath -notmatch $Helpers -and $_.ExecutablePath -notmatch '\\Steamworks Shared\\' } | Sort-Object CreationDate -Descending | Select-Object -First 1
     if ($other) { $facts.other = $other.ExecutablePath.Substring(3) }
   }
   if (-not $game -and $s.lastSeenAt) {
@@ -1293,16 +1430,33 @@ function Get-GameRules([string]$Folder, [string]$Mode = 'Enabled', $Files = $nul
 }
 
 # Windows only stores the rules; this task turns them into something that blocks. It's switched off on some installations.
-# True once Windows itself says that they are in force
-function Wait-Rules([DateTime]$Since) {
+# True once the rules in force are exactly these (rule ids of each kind) and Windows has said so after it wrote the last of them.
+# Its message alone isn't enough: it comes twice, and the first time only a part of the files is new. On a busy PC more than a
+# second lies between the two
+function Wait-Rules($Want, [int]$Seconds = 30) {
   $task = @{ TaskPath = '\Microsoft\Windows\AppID\'; TaskName = 'PolicyConverter' }
   [void](Enable-ScheduledTask @task -ErrorAction Stop)
   Start-ScheduledTask @task -ErrorAction Stop
-  for ($i = 0; $i -lt 40; $i++) {
-    Start-Sleep -Milliseconds 300
-    if (Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8001; StartTime = $Since } -MaxEvents 1 -ErrorAction SilentlyContinue) { return $true }
+  $w = [Diagnostics.Stopwatch]::StartNew()
+  while ($w.ElapsedMilliseconds -lt $Seconds * 1000) {
+    Start-Sleep -Milliseconds 120
+    try {
+      $there = $true; $written = [DateTime]::MinValue
+      foreach ($kind in $RuleKinds) {
+        $at = [IO.File]::GetLastWriteTime((Get-RulePath $kind)); if ($at -gt $written) { $written = $at }
+        $f = Read-RuleFile $kind; if (-not $f.blocks -or (@($f.ids | Sort-Object) -join ' ') -cne (@($Want[$kind] | Sort-Object) -join ' ')) { $there = $false; break }
+      }
+      # the message of this writing, or a later one; the two clocks are the same, but not to the millisecond
+      if ($there -and (Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8001; StartTime = $written.AddMilliseconds(-20) } -MaxEvents 1 -ErrorAction SilentlyContinue)) { return $true }
+    } catch { }  # being written at this moment
   }
   return $false
+}
+# The rule ids of each kind in our own file
+function Get-RuleIds([string]$Xml) {
+  $ids = @{}; foreach ($kind in $RuleKinds) { $ids[$kind] = @() }
+  foreach ($c in ([xml]$Xml).SelectNodes('/AppLockerPolicy/RuleCollection')) { $ids[$c.GetAttribute('Type')] = @($c.ChildNodes | ForEach-Object { $_.GetAttribute('Id').ToLowerInvariant() }) }
+  return $ids
 }
 
 # Switches the rules on. False = they aren't in force, and then no game is opened
@@ -1328,14 +1482,14 @@ function Set-GameRules([string]$Folder) {
     $rules = Get-GameRules $Folder 'Enabled' $files @(Get-WritablePlaces) $(if ($player -and (Test-SeatOn $player)) { $player.sid } else { '' })
     # exactly these are in force already, and nobody has touched them since
     $print = Join-Path $StateDir 'rules.print'; $bare = { param($t) [regex]::Replace([string]$t, 'Id="[0-9a-fA-F-]{36}"', '') }
-    if ((Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath $print) -and (& $bare (Read-Text $file)) -ceq (& $bare $rules) -and (Read-Text $print) -ceq [string](Get-RulesPrint) -and (Get-Service AppIDSvc).Status -eq 'Running') { return $true }
+    if ((Test-Path -LiteralPath $file) -and (& $bare (Read-Text $file)) -ceq (& $bare $rules) -and (Test-Rules 0)) { return $true }
     [IO.File]::WriteAllText($file, $rules)
-    $since = Get-Date
+    Remove-Item -LiteralPath $print -Force -ErrorAction SilentlyContinue  # whatever happens now: the old ones don't count any more
     Set-AppLockerPolicy -XmlPolicy $file -ErrorAction Stop
     & "$env:SystemRoot\System32\sc.exe" config AppIDSvc start= auto | Out-Null
     if ((Get-Service AppIDSvc).Status -ne 'Running') { Start-Service AppIDSvc -ErrorAction Stop }
-    if (-not (Wait-Rules $since) -or (Get-Service AppIDSvc).Status -ne 'Running') { return $false }
-    [IO.File]::WriteAllText((Join-Path $StateDir 'rules.print'), (Get-RulesPrint))
+    if (-not (Wait-Rules (Get-RuleIds $rules)) -or (Get-Service AppIDSvc).Status -ne 'Running') { Write-Note 'rules: Windows did not put them in force'; return $false }
+    [IO.File]::WriteAllText($print, (Get-RulesPrint))
     return $true
   } catch { Write-Note "rules: $($_.Exception.Message)"; return $false }
 }
@@ -1343,7 +1497,7 @@ function Clear-GameRules {
   Import-Module AppLocker
   $file = Join-Path $env:TEMP 'nimbuz-no-rules.xml'
   [IO.File]::WriteAllText($file, '<AppLockerPolicy Version="1" />')
-  try { $since = Get-Date; Set-AppLockerPolicy -XmlPolicy $file; [void](Wait-Rules $since) } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
+  try { Set-AppLockerPolicy -XmlPolicy $file; [void](Enable-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName PolicyConverter); Start-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName PolicyConverter; Start-Sleep -Seconds 3 } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
 }
 
 # ── The player's screen: the game, and nothing else ──────────────────────────────────────────────────────────────────
@@ -1351,8 +1505,53 @@ function Clear-GameRules {
 function Write-Note([string]$Text) {
   try { $f = Join-Path $StateDir 'notes.log'; if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -gt 500000) { Remove-Item -LiteralPath $f }; [IO.File]::AppendAllText($f, "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $Text`r`n") } catch { }
 }
+# What is really in force: the files Windows' driver works from, one for each kind of program. In each: whether the rules block or
+# only watch, every rule with its id, its condition and its name, and the list of permissions that decides in the end
+$RuleKinds = 'Exe', 'Script', 'Msi', 'Appx'
+function Get-RulePath([string]$Kind) { "$env:SystemRoot\System32\AppLocker\$Kind.AppLocker" }
+function Read-RuleFile([string]$Kind) {
+  $b = [IO.File]::ReadAllBytes((Get-RulePath $Kind)); $int = { param($at) [BitConverter]::ToInt32($b, $at) }
+  if ($b.Length -lt 36 -or (& $int 0) -ne 0x46507041) { throw 'not a rule file' }
+  $from = & $int 8; $n = & $int 12; $sd = & $int 16; $ids = New-Object Collections.Generic.List[string]; $rules = New-Object Collections.Generic.List[string]; $list = New-Object Collections.Generic.List[string]
+  for ($i = 0; $i -lt $n; $i++) {
+    $e = $from + 28 * $i; $part = foreach ($o in 0, 16, 8) { [Text.Encoding]::Unicode.GetString($b, [BitConverter]::ToInt32($b, $e + $o), [BitConverter]::ToInt32($b, $e + $o + 4)) }
+    $rules.Add($part -join '|')
+    if ($part[0] -match '^[0-9a-fA-F-]{36}$') { $ids.Add($part[0].ToLowerInvariant()) }  # two more are Windows' own, in every file
+  }
+  $at = $sd + [BitConverter]::ToInt32($b, $sd + 16); $entries = [BitConverter]::ToUInt16($b, $at + 4); $at += 8; $order = ''
+  for ($i = 0; $i -lt $entries; $i++) {
+    $size = [BitConverter]::ToUInt16($b, $at + 2); $type = if ($b[$at] -in 1, 6, 10, 12) { 'no' } else { 'yes' }
+    if (-not $order.EndsWith($type)) { $order += " $type" }  # a "no" only counts while it stands before every "yes"
+    $list.Add([BitConverter]::ToString($b, $at, $size)); $at += $size
+  }
+  [pscustomobject]@{ blocks = (& $int 24) -eq 1; ids = $ids.ToArray(); rules = $rules.ToArray(); list = $list.ToArray(); order = $order }
+}
+# Windows writes these files again whenever it renews its policies, and not always in the same order: their bytes say nothing, what is
+# in them does. The store it makes them from counts as well. 'none' = one is missing or can't be read
 function Get-RulesPrint {
-  -join ('Exe', 'Script', 'Msi', 'Appx' | ForEach-Object { $f = "$env:SystemRoot\System32\AppLocker\$_.AppLocker"; if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.Substring(0, 24) } else { 'none' } })
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $store = foreach ($kind in $RuleKinds) {
+      $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Policies\Microsoft\Windows\SrpV2\$kind"); if (-not $key) { return 'none' }
+      try { $names = $key.GetSubKeyNames(); [Array]::Sort($names, [StringComparer]::OrdinalIgnoreCase); "$kind $($key.GetValue('EnforcementMode'))"; foreach ($name in $names) { $one = $key.OpenSubKey($name); "$($name.ToLowerInvariant()) $($one.GetValue('Value'))"; $one.Dispose() } } finally { $key.Dispose() }
+    }
+    $all = foreach ($kind in $RuleKinds) { $f = Read-RuleFile $kind; $a = $f.rules; $z = $f.list; [Array]::Sort($a, [StringComparer]::Ordinal); [Array]::Sort($z, [StringComparer]::Ordinal); "$kind $($f.blocks)$($f.order)`n$($a -join "`n")`n$($z -join "`n")" }
+    return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((@($all) + @($store)) -join "`n"))).Replace('-', '')
+  } catch { return 'none' } finally { $sha.Dispose() }
+}
+# Are our rules in force? Windows may be writing them again at this very moment, so a "no" is looked at for two more seconds
+function Test-Rules([int]$Patience = 2000) {
+  $file = Join-Path $StateDir 'rules.print'; $w = [Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    if ((Get-Service AppIDSvc).Status -eq 'Running' -and (Test-Path -LiteralPath $file)) {
+      $want = (Read-Text $file).Trim(); $is = Get-RulesPrint
+      if ($want.Length -eq 64 -and $is -ceq $want) { return $true }
+      # from the helper before this one, which compared bytes: taken over once if they still fit, so that no session ends when it is replaced
+      if ($want.Length -eq 96 -and $is -ne 'none' -and (-join ($RuleKinds | ForEach-Object { (Get-FileHash -LiteralPath (Get-RulePath $_) -Algorithm SHA256).Hash.Substring(0, 24) })) -ceq $want) { [IO.File]::WriteAllText($file, $is); return $true }
+    }
+    if ($w.ElapsedMilliseconds -ge $Patience) { return $false }
+    Start-Sleep -Milliseconds 150
+  }
 }
 function Test-SeatOn($Player) { return [string](Get-Reg "Registry::HKEY_USERS\$($Player.sid)\Software\Microsoft\Windows\CurrentVersion\Policies\System" 'Shell') -eq "`"$SeatExe`"" }
 
@@ -1379,7 +1578,7 @@ function Get-SeatFaults($Player, $Programs) {
   if (-not $Player -or -not (Test-SeatOn $Player)) { return }
   $shells = @($Programs | Where-Object { $_.ExecutablePath -eq $SeatExe })
   if (-not $shells.Count) { 'shell' }
-  if ((Get-Service AppIDSvc).Status -ne 'Running' -or -not (Test-Path -LiteralPath (Join-Path $StateDir 'rules.print')) -or (Get-RulesPrint) -ne (Read-Text (Join-Path $StateDir 'rules.print'))) { 'rules' }
+  if (-not (Test-Rules)) { 'rules' }
   if ((Get-Service mpssvc).Status -ne 'Running' -or @('DomainProfile', 'StandardProfile', 'PublicProfile' | Where-Object { (Get-Reg "$FirewallPolicy\$_" 'EnableFirewall') -eq '0' }).Count) { 'firewall' }
   $session = $(if ($shells.Count) { $shells[0].SessionId } else { @($Programs | Where-Object { $_.Name -eq 'sihost.exe' } | ForEach-Object { $_.SessionId }) + -1 | Select-Object -First 1 })
   foreach ($p in $Programs) {
@@ -1610,7 +1809,7 @@ function Invoke-Clean($O) {
   $roots = Get-SignInRoots $player
   $programs = { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match $SignInPrograms -or ($_.Name -eq 'Launcher.exe' -and $_.ExecutablePath -match '\\Rockstar Games\\') -or ($_.SessionId -ne 0 -and $_.ExecutablePath -match '\\(Electronic Arts\\EA Desktop|Ubisoft\\Ubisoft Game Launcher|Epic Games\\Launcher)\\') }) }
   # they write their sign-in back when they close, so all of them have to be gone first
-  for ($i = 0; $i -lt 5 -and @(& $programs).Count; $i++) { & $programs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds 1 }
+  for ($i = 0; $i -lt 5 -and @(& $programs).Count; $i++) { [void](Stop-Programs @(& $programs | ForEach-Object { [int]$_.ProcessId })); Start-Sleep -Milliseconds 500 }
   if (@(& $programs).Count) { $answer.left = @('a launcher is still open'); return $answer }
   $aside = Join-Path $StateDir "saves\$($answer.id)"
   [void](Get-SignIns $roots -Clear -Aside $aside)
@@ -1639,16 +1838,18 @@ function Invoke-Clean($O) {
 function Get-LeftBehind($Player) { @(Get-SignIns (Get-SignInRoots $Player) | Where-Object { $_ -notmatch 'htmlcache|webcache|http2|Cookies' }) }
 # Closes the launchers and takes away what is left of a sign-in. Only for a machine that is nobody's at this moment
 function Clear-LeftBehind($Player, [string]$Aside) {
-  Get-Programs | Where-Object { $_.Name -match $SignInPrograms -and $_.SessionId -ne 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  Start-Sleep -Milliseconds 800
+  [void](Stop-Programs @(Get-CimInstance Win32_Process -Property ProcessId, Name, SessionId | Where-Object { $_.Name -match $SignInPrograms -and $_.SessionId -ne 0 } | ForEach-Object { [int]$_.ProcessId }))
+  Start-Sleep -Milliseconds 300
   [void](Get-SignIns (Get-SignInRoots $Player) -Clear -Aside (Join-Path $StateDir "saves\$Aside"))
 }
 
-# On a free machine the slow launchers are opened and wait at their empty sign-in, so a player sees it at once. Opened anew
-# after a while, because a sign-in page doesn't stay good for ever. Never while a session is on, or with an account here.
-$WarmMinutes = 25
+# On a free machine Steam and Epic are opened and wait at their empty sign-in: a player has them at once, and a store that doesn't get
+# there is noticed before anybody is given this machine. Never while a session is on, or with an account here. Steam is opened anew
+# after a while (minutes). Epic's page is loaded for the player who comes (Invoke-Open), and here only so that the launcher stays up to
+# date: 58 machines that load it every 25 minutes with nobody in front of them look like a robot to Epic
+$RenewMinutes = @{ steam = 25; epic = 360 }
 function Invoke-Warm {
-  $answer = [ordered]@{ warm = $false; why = '' }
+  $answer = [ordered]@{ warm = $false; why = ''; stores = [ordered]@{} }
   $s = Read-State
   if ($s -and -not (Get-Prop $s 'cleaned') -and -not (Get-Prop $s 'error')) { $answer.why = 'a session is on'; return $answer }
   $player = Get-Player
@@ -1657,20 +1858,23 @@ function Invoke-Warm {
   $programs = Get-Programs
   $faults = @(Get-SeatFaults $player $programs)
   if ($faults.Count) { $answer.why = "the seat is not in order: $($faults -join ', ')"; return $answer }
-  $since = $null
-  if (Test-Path -LiteralPath $WarmFile) { try { $since = [DateTime]::Parse((Read-Text $WarmFile).Trim(), $null, [Globalization.DateTimeStyles]::RoundtripKind) } catch { } }
-  $up = { param($id) @($programs | Where-Object { $_.Name -eq $LauncherPrograms[$id][0] -and $_.SessionId -ne 0 }).Count -gt 0 }
-  $ids = @('steam', 'epic' | Where-Object { Get-LinkHandler $_ })
+  $ids = @('steam', 'epic' | Where-Object { Get-LinkHandler $_ }); $failed = @()
   $left = @(Get-LeftBehind $player)
-  if ($left.Count) { Write-Note "left on the free machine, cleaned: $($left -join '; ')" }
-  $old = $left.Count -or -not $since -or ([DateTime]::UtcNow - $since).TotalMinutes -ge $WarmMinutes
-  if (-not $old -and -not @($ids | Where-Object { -not (& $up $_) }).Count) { $answer.warm = $true; return $answer }
-  if ($old) { Clear-LeftBehind $player 'warm'; $programs = Get-Programs }
-  if (@(Get-LeftBehind $player).Count) { $answer.why = 'an account is here'; return $answer }
-  try { [void](Invoke-SetupAll (Get-Library -Quick) $player) } catch { Write-Note "Steam's setup: $($_.Exception.Message)" }
-  foreach ($id in $ids) { if (-not (& $up $id)) { Start-AsPlayer $player (Get-LinkHandler $id).exe $(if ($id -eq 'epic') { $EpicSpeaks } else { $null }); Start-Sleep -Milliseconds 700 } }
-  [IO.File]::WriteAllText($WarmFile, [DateTime]::UtcNow.ToString('o'))
-  $answer.warm = $true; $answer.why = 'opened'
+  if ($left.Count) {
+    Write-Note "left on the free machine, cleaned: $($left -join '; ')"; Clear-LeftBehind $player 'warm'; $programs = Get-Programs
+    if (@(Get-LeftBehind $player).Count) { $answer.why = 'an account is here'; return $answer }
+  }
+  # every machine at a time of its own, or all of them would do it in the same minute
+  $own = 0.8 + 0.4 * ([Math]::Abs([int64]$Vm.GetHashCode()) % 100) / 100
+  $due = @($ids | Where-Object { -not (Test-AtSignIn $_ $player $programs) -or ((Get-Date) - (Get-StoreMain $_ $programs).CreationDate).TotalMinutes -ge $RenewMinutes[$_] * $own })
+  if ($due.Count) {
+    foreach ($id in $due) { [void](Close-Store $id $player) }
+    try { [void](Invoke-SetupAll (Get-Library -Quick) $player) } catch { Write-Note "Steam's setup: $($_.Exception.Message)" }
+    $failed = @(Open-Stores $due $player)
+    $answer.why = $(if ($failed.Count) { "$($failed -join ' and ') did not get to the sign-in" } else { 'opened' })
+  }
+  foreach ($id in $ids) { $answer.stores[$id] = $failed -notcontains $id }
+  $answer.warm = -not $failed.Count
   return $answer
 }
 
@@ -1736,7 +1940,7 @@ function Set-EpicRecords($Library, $Games) {
   $have = { param($where, $type) (@(Get-ChildItem -LiteralPath $where -Filter "*.$type" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName }) | Sort-Object) -join ' ' }
   if (-not $new.Count -or ((& $have $items 'item') -eq $want -and (& $have $installs 'egi') -eq $want)) { return [pscustomobject]@{ games = $new.Count; changed = $false; problems = $problems } }
   # it reads them when it starts and writes them when it ends, so it has to be closed
-  Get-Process EpicGamesLauncher, EpicWebHelper, EpicOnlineServices*, EOSOverlayRenderer* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  [void](Stop-Programs @(Get-Process EpicGamesLauncher, EpicWebHelper, EpicOnlineServices*, EOSOverlayRenderer* -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id }))
   Stop-Service EpicOnlineServices, EpicGamesUpdater -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1
   Get-ChildItem -LiteralPath $items -Filter '*.item' -File | Remove-Item -Force; Get-ChildItem -Path "$items\Pending\*.item" -File -ErrorAction SilentlyContinue | Remove-Item -Force; Get-ChildItem -LiteralPath $installs -Filter '*.egi' -File | Remove-Item -Force
   $plain = New-Object Text.UTF8Encoding($false)
@@ -1797,10 +2001,20 @@ function Update-Seat($Player) {
   }
   [IO.File]::WriteAllText($mark, $want); Write-Note 'the black screen was renewed'
 }
+# A page, and above all a check for robots, that is loaded with a wrong time can count as run out at once. Windows corrects its clock
+# two minutes after a start; so it is looked at here, before any store opens. $Now: the backend's time, in milliseconds since 1970
+function Set-Clock($Now) {
+  $right = $Now -as [int64]; if (-not $right) { return }
+  $off = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $right
+  if ($off -gt -3000 -and $off -lt 15000) { return }  # that time was on its way for a moment, so a little later is right
+  [void](Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds($right + 500).LocalDateTime)); & "$env:SystemRoot\System32\w32tm.exe" /resync /nowait | Out-Null
+  Write-Note "the clock was $([Math]::Round($off / 1000)) s off and was set right"
+}
 function Invoke-Ready($O) {
   $answer = [ordered]@{ ready = $false; address = $false; epic = 0; ubisoft = 0; ea = 0; problems = @() }
   $s = Read-State
   if ($s -and -not (Get-Prop $s 'cleaned') -and -not (Get-Prop $s 'error')) { $answer.ready = $true; $answer.problems = @('a session is on: nothing changed'); return $answer }
+  try { Set-Clock (Get-Prop $O 'now') } catch { Write-Note "the clock: $($_.Exception.Message)" }
   $address = [string](Get-Prop $O 'publicIp'); $file = 'C:\ProgramData\Nimbuz\Config\public-ip.txt'
   if ($address -match '^\d{1,3}(\.\d{1,3}){3}$') {
     $new = $false
@@ -1852,7 +2066,7 @@ function Invoke-Agent {
       $say = [ordered]@{ vm = $settings.vm }; if ($clean) { $say.clean = $clean } elseif ($facts) { $say.launch = $facts }
       $r = Send-Signed $settings 'rigs/launch' $say
       $clean = $null
-      $facts = if ($r.order -and $r.order.do -eq 'clean') { $clean = Invoke-Clean $r.order; if (-not $clean.clean) { $wait = 15 }; $null } elseif ($r.order) { if ($r.order.do -eq 'open') { Invoke-Open $r.order } else { Invoke-Close $r.order } } elseif ($r.watch) { Get-Facts } else { $null }
+      $facts = if ($r.order -and $r.order.do -eq 'clean') { $clean = Invoke-Clean $r.order; if (-not $clean.clean) { $wait = 15 }; $null } elseif ($r.order) { if ($r.order.do -eq 'open') { Invoke-Open $r.order } elseif ($r.order.do -eq 'reload') { Invoke-Reload $r.order } else { Invoke-Close $r.order } } elseif ($r.watch) { $wait = 0; Wait-Change 2; Get-Facts } else { $null }
     } catch { $wait = 15 }
     if ($Once) { return }
     Start-Sleep -Seconds $wait
@@ -1882,13 +2096,14 @@ function Read-Order { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64Strin
 
 # one at a time: two orders at once would both see "not open yet"
 $lock = New-Object Threading.Mutex($false, 'Global\NimbuzLibrary')
-$needsLock = $Action -in 'Open', 'State', 'Close', 'Clean', 'SeatOn', 'SeatOff', 'Warm', 'Ready'
+$needsLock = $Action -in 'Open', 'State', 'Close', 'Clean', 'SeatOn', 'SeatOff', 'Warm', 'Ready', 'Reload'
 if ($needsLock) { try { if (-not $lock.WaitOne(60000)) { throw 'busy' } } catch [Threading.AbandonedMutexException] { } }
 try {
   switch ($Action) {
     'Scan' { Write-Json (Invoke-Scan) }
     'Open' { Write-Json (Invoke-Open (Read-Order)) }
-    'State' { if ($Wait -gt 0) { Wait-End ([Math]::Min($Wait, 10)) }; Write-Json (Get-Facts) }
+    'State' { if ($Wait -gt 0) { Wait-Change ([Math]::Min($Wait, 10)) }; Write-Json (Get-Facts) }
+    'Reload' { Write-Json (Invoke-Reload (Read-Order)) }
     'Close' { Write-Json (Invoke-Close (Read-Order)) }
     'Clean' { Write-Json (Invoke-Clean (Read-Order)) }
     'SignIns' { Write-Json ([ordered]@{ found = @(Get-SignIns (Get-SignInRoots (Get-Player))) }) }

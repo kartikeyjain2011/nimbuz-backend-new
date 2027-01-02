@@ -835,6 +835,92 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('game library on Postgre
       expect(l.signInSince).toBeNull();
     });
 
+    it('counts the sign-in from when it began, however often the PC is asked', async () => {
+      session = await start('nier-automata');
+      await picture();
+      const id = (await launches.sync(RIG, null)).order!.id;
+      const row = () => db.gameLaunch.findFirstOrThrow({ where: { id } });
+      // a look every 0.7 s was rounded up to a whole second each time: five minutes were over after four
+      for (let i = 0; i < 12; i++) await says(id, { signedIn: false });
+      expect(await row()).toMatchObject({ state: 'sign_in', signInSeconds: 0 });
+      const began = (await row()).signInSince!;
+      await says(id, { signedIn: false });
+      expect((await row()).signInSince).toEqual(began);
+      await db.$executeRaw`UPDATE "GameLaunch" SET "requestedAt" = now() - interval '310 seconds', "signInSince" = now() - interval '297 seconds', "openedAt" = now() - interval '300 seconds'`;
+      await says(id, { signedIn: false });
+      expect((await row()).state).toBe('sign_in');
+      await db.$executeRaw`UPDATE "GameLaunch" SET "signInSince" = now() - interval '301 seconds'`;
+      await says(id, { signedIn: false });
+      expect(await row()).toMatchObject({ state: 'failed', reason: 'no_sign_in' });
+    });
+
+    describe('loading the sign-in again', () => {
+      const canReload = async () => (await launches.view(session))!.canReload;
+      const ask = () => launches.reloadStore('player', session);
+      const refused = async (code: string) => expect(ask()).rejects.toMatchObject({ status: 409, response: { code } });
+      const later = (s: number) => db.$executeRaw`UPDATE "GameLaunch" SET "reloadAskedAt" = "reloadAskedAt" - ${s}::int * interval '1 second'`;
+      let id: string;
+      beforeEach(async () => {
+        session = await start('hitman');
+        await picture();
+        id = (await launches.sync(RIG, null)).order!.id;
+      });
+
+      it('goes to the PC once, in the same session and the same five minutes', async () => {
+        await refused('NOT_NOW'); // no sign-in open yet
+        expect((await says(id, { signedIn: false, reloads: 0 })).order).toBeNull();
+        expect(await canReload()).toBe(true);
+        await db.$executeRaw`UPDATE "GameLaunch" SET "requestedAt" = now() - interval '110 seconds', "signInSince" = now() - interval '100 seconds', "openedAt" = now() - interval '104 seconds'`;
+        expect(await ask()).toMatchObject({ state: 'sign_in', canReload: false });
+        await refused('TOO_SOON');
+        // handed out at the PC's next word, whether it has news or not, until it says that it's done
+        expect((await launches.sync(RIG, null)).order).toEqual({ do: 'reload', id, attempt: 1, n: 1 });
+        expect((await says(id, { signedIn: false, reloads: 0 })).order).toEqual({ do: 'reload', id, attempt: 1, n: 1 });
+        // on its way: the store isn't there for a moment. That is no "closed", and its time goes on
+        await says(id, { launcherUp: false, signedIn: null, reloads: 1 });
+        expect(await state()).toBe('opening');
+        expect((await db.gameLaunch.findFirstOrThrow({ where: { id } })).signInSince).not.toBeNull();
+        expect((await says(id, { signedIn: false, reloads: 1 })).order).toBeNull();
+        const l = await db.gameLaunch.findFirstOrThrow({ where: { id } });
+        expect(l).toMatchObject({ state: 'sign_in', signInSeconds: 0, reloadsAsked: 1, reloadsDone: 1, closedAt: null });
+        expect(Date.now() - l.signInSince!.getTime()).toBeGreaterThanOrEqual(100_000);
+        expect(await canReload()).toBe(false); // 15 seconds aren't over
+        await later(15);
+        expect(await canReload()).toBe(true);
+        await ask();
+        expect((await launches.sync(RIG, null)).order).toMatchObject({ do: 'reload', n: 2 });
+        expect(await events()).toEqual(['launch.opened', 'launch.sign_in', 'launch.reloaded', 'launch.sign_in', 'launch.reloaded']);
+      });
+
+      it('is for the player of the session alone, and never once somebody is signed in or the game runs', async () => {
+        await says(id, { signedIn: false, reloads: 0 });
+        await expect(launches.reloadStore('somebody else', session)).rejects.toMatchObject({ status: 404 });
+        await expect(launches.reloadStore('player', 'no such session')).rejects.toMatchObject({ status: 404 });
+        await ask();
+        // they signed in at that very moment: the order is dropped, also for a manager that has just started and has nothing to say yet
+        expect((await says(id, { signedIn: true, reloads: 0 })).order).toBeNull();
+        expect((await launches.sync(RIG, null)).order).toBeNull();
+        expect(await canReload()).toBe(false);
+        await later(60);
+        await refused('NOT_NOW');
+        await says(id, { program: 'EpicGames\\HITMAN\\Retail\\HITMAN.exe', aliveSeconds: 30, byLauncher: true, reloads: 0 });
+        await refused('NOT_NOW');
+      });
+
+      it('is not offered on a PC that does not know the order: an older one would take it for "close"', async () => {
+        await says(id, { signedIn: false });
+        expect(await canReload()).toBe(false);
+        await refused('NOT_NOW');
+      });
+
+      it('two clicks at once load it once', async () => {
+        await says(id, { signedIn: false, reloads: 0 });
+        const both = await Promise.allSettled([ask(), ask()]);
+        expect(both.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+        expect((await db.gameLaunch.findFirstOrThrow({ where: { id } })).reloadsAsked).toBe(1);
+      });
+    });
+
     it('tells the machine again when it never answered', async () => {
       session = await start('hitman');
       await picture();

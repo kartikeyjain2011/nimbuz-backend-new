@@ -6,7 +6,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { PlanId } from '@prisma/client';
-import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
 import { ActivityLog } from '../activity/activity-log.service';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { MailService } from '../mail/mail.service';
@@ -64,6 +64,7 @@ class LaunchFactsDto implements LaunchFacts {
   @IsOptional() @IsString() @MaxLength(20) second?: string | null;
   @IsOptional() @IsNumber() secondGone?: number;
   @IsOptional() @IsNumber() installing?: number;
+  @IsOptional() @IsInt() @Min(0) reloads?: number;
   @IsOptional() @IsNumber() launcherGone?: number;
   @IsOptional() @IsNumber() signedOut?: number;
   @IsOptional() @IsBoolean() owned?: boolean | null;
@@ -87,6 +88,8 @@ class ManagedPcDto implements ManagedPc {
   @IsBoolean() ready!: boolean;
   @IsOptional() @IsIP(4) ip?: string;
   @IsOptional() @IsString() @MaxLength(300) note?: string;
+  @IsOptional() @IsString() @MaxLength(253) node?: string;
+  @IsOptional() @IsString() @Matches(/^[0-9a-f:.]{2,20}$/) card?: string;
 }
 class ManagedPcsDto {
   @IsArray() @ArrayMaxSize(5000) @ArrayUnique((p: ManagedPcDto) => p?.name) @ValidateNested({ each: true }) @Type(() => ManagedPcDto) pcs!: ManagedPcDto[];

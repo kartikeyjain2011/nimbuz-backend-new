@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { guestCommand } from './guest.mjs';
 import { Kube } from './kube.mjs';
 import { claim, whileLeading } from './leader.mjs';
-import { NOTE, Pc } from './pc.mjs';
+import { cardOf, NOTE, Pc } from './pc.mjs';
 import { ApiError, metrics } from './server.mjs';
 
 const files = { 'nimbuz-library.ps1': Buffer.from('x'), 'NimbuzSeat.cs': Buffer.from('y'), 'SteamOwned.cs': Buffer.from('z') };
@@ -21,13 +23,16 @@ function cluster({ disposable = true } = {}) {
     podOf: async (vm) => c.pods[vm] && { ...c.pods[vm], notes: { ...c.pods[vm].notes } },
     annotatePod: async (name, a) => { for (const p of Object.values(c.pods)) if (p.name === name) Object.assign(p.notes, a); },
     deleteVmi: async (vm) => { c.deleted.push(vm); c.dead = false; c.add(vm); },
-    async exec(_pod, _container, _cmd, input) {
+    warm: true, calls: [],
+    async exec(_pod, _container, cmd, input) {
+      if (cmd.at(-1).includes('MDEV_PCI_RESOURCE')) return '/sys/devices/pci0000:37/0000:37:01.0/0000:38:01.3/4b2f0c9e-5b1a-4a57-9c0e-3f5b7c1d2e3f\n';
       const req = JSON.parse(/'(\{"execute".*\})'/.exec(input)[1]);
       const script = Buffer.from(req.arguments['input-data'], 'base64').toString();
       const action = /-Action (\w+)/.exec(script)?.[1] ?? (script.includes('NimbuzSeat -ErrorAction') ? 'signed in?' : 'other');
       c.ran.push(action);
+      c.calls.push(script);
       if (c.dead) throw new Error('Guest agent is not responding');
-      return { 'signed in?': 'in', other: 'none', Ready: '{"ready":true,"epic":42,"ubisoft":15,"ea":3,"problems":[]}', Clean: '{"id":"s","clean":true,"left":[]}', Open: '{"id":"s","attempt":1}', State: '{"id":"s","attempt":1,"program":"a.exe"}', Warm: '{}' }[action];
+      return { 'signed in?': 'in', other: 'none', Ready: '{"ready":true,"epic":42,"ubisoft":15,"ea":3,"problems":[]}', Clean: '{"id":"s","clean":true,"left":[]}', Open: '{"id":"s","attempt":1}', Close: '{"id":"s","attempt":1,"cleaned":true}', State: '{"id":"s","attempt":1,"program":"a.exe"}', Reload: '{"id":"s","attempt":1,"reloads":1}', Warm: JSON.stringify({ warm: c.warm, why: c.warm ? 'opened' : 'epic did not get to the sign-in' }) }[action];
     },
     lease: async () => lease && structuredClone(lease),
     createLease: async (_n, spec) => { if (lease) throw Object.assign(new Error('exists'), { status: 409 }); lease = { metadata: { name: 'l', v: ++version }, spec }; },
@@ -129,4 +134,94 @@ test('metrics name every PC while leading, and a backend outage is told apart', 
   assert.match(text, /nimbuz_pc_reset_seconds\{pc="pc-1"\} 107/);
   assert.equal(metrics([], false), '# TYPE nimbuz_manager_leading gauge\nnimbuz_manager_leading 0\n');
   assert.equal(new ApiError('x').name, 'ApiError');
+});
+
+test('no player gets a PC before its stores are at their sign-in, and it is asked again soon', async () => {
+  let now = 0;
+  const c = cluster(); c.add('pc-1'); c.warm = false;
+  const pc = make(c, () => ({}), { now: () => now });
+  const turn = async () => { await pc.turn(); pc.answeredAt = now; };
+  await turn();
+  assert.deepEqual([pc.state, pc.storesReady, pc.takesPlayers(), pc.cold], ['free', false, false, 'epic did not get to the sign-in']);
+  now += 5e3; await turn();
+  assert.equal(c.ran.filter((a) => a === 'Warm').length, 1);
+  now += 11e3; c.warm = true; await turn();
+  assert.deepEqual([pc.takesPlayers(), pc.cold, pc.coldFor()], [true, '', 0]);
+  // the stores themselves are down: then it is used all the same
+  c.warm = false; now += 61e3; await turn();
+  assert.equal(pc.takesPlayers(), false);
+  pc.anyway = () => true;
+  assert.equal(pc.takesPlayers(), true);
+});
+
+test('after a session the stores are opened before the backend hears that the PC is clean', async () => {
+  const c = cluster(); c.add('pc-1');
+  const pc = make(c, (b) => (b.clean ? (c.ran.push('told'), {}) : c.ran.includes('Clean') ? {} : { order: { do: 'clean', id: 's' } }));
+  await pc.turn(AbortSignal.timeout(20_000)); await pc.turn();
+  assert.deepEqual(c.ran.slice(c.ran.indexOf('Clean')), ['Clean', 'Warm', 'told']);
+  assert.equal(pc.storesReady, true);
+});
+
+test('loads the sign-in again when told to, looks with patience, and never takes an unknown order for "close"', async () => {
+  const c = cluster(); c.add('pc-1');
+  const got = [], answers = [{ order: { do: 'reload', id: 's', attempt: 1, n: 1 }, watch: 's' }, { watch: 's' }, { order: { do: 'dance', id: 's' } }];
+  const pc = make(c, (b) => (got.push(b), answers.shift()));
+  await pc.turn();
+  assert.equal(c.ran.at(-1), 'Reload');
+  assert.equal(await pc.turn(), 0);
+  assert.equal(got[1].launch.reloads, 1);
+  assert.match(c.calls.at(-1), /-Action State .*-Wait 8/);
+  const before = c.ran.length;
+  await assert.rejects(pc.turn(), /doesn't know: dance/);
+  assert.equal(c.ran.length, before);
+});
+
+test('finds the graphics card a PC is on', async () => {
+  assert.equal(cardOf('/sys/devices/pci0000:37/0000:37:01.0/0000:38:00.4/4b2f0c9e-5b1a-4a57-9c0e-3f5b7c1d2e3f\n'), '0000:38');
+  assert.equal(cardOf(''), null);
+  assert.equal(cardOf('/sys/bus/mdev/devices/x'), null);
+  const c = cluster(); c.add('pc-1'); c.pods['pc-1'].node = 'n1';
+  const pc = make(c, () => ({}));
+  await pc.turn();
+  assert.deepEqual([pc.node, pc.card], ['n1', '0000:38']);
+});
+
+test('every helper file fits into one call to the PC', () => {
+  for (const name of ['nimbuz-library.ps1', 'NimbuzSeat.cs', 'SteamOwned.cs']) {
+    const body = gzipSync(readFileSync(new URL(`../deploy/agent/${name}`, import.meta.url))).toString('base64');
+    assert.ok(guestCommand('gaming_pc-1', body + 'x'.repeat(700)).length < 128_000, name);
+  }
+});
+
+test('should our look at the stores fail on every PC, they are used all the same', async () => {
+  let now = 0;
+  const c = cluster(); c.add('pc-1');
+  const exec = c.exec;
+  c.exec = async (...a) => { const r = await exec(...a); if (c.ran.at(-1) === 'Warm') throw new Error('a mistake in the helper'); return r; };
+  const pc = make(c, () => ({}), { now: () => now });
+  await assert.rejects(pc.turn(), /a mistake/);
+  now += 5e3; await pc.turn(); pc.answeredAt = now;
+  assert.deepEqual([pc.state, pc.takesPlayers(), pc.coldFor() > 0, pc.cold], ['free', false, true, 'a mistake in the helper']);
+  pc.anyway = () => true; // what the crew says when it is like this on many
+  assert.equal(pc.takesPlayers(), true);
+});
+
+test('an order does not wait for the end of a long look: the PC is woken, once', async () => {
+  const c = cluster(); c.add('pc-1');
+  const exec = c.exec;
+  let wake, asked = 0;
+  c.exec = async (...a) => {
+    const r = await exec(...a);
+    if (c.calls.at(-1)?.includes('wake.txt')) { c.woken = (c.woken ?? 0) + 1; wake(); return 'ok'; }
+    if (c.ran.at(-1) === 'State') await new Promise((ok) => (wake = ok));
+    return r;
+  };
+  // while the PC looks, the player ends the session; the order comes again with the next question
+  const pc = make(c, (b) => (b.launch ? { order: { do: 'close', id: 's' } } : ++asked < 3 ? { watch: 's' } : { order: { do: 'close', id: 's' } }));
+  const from = Date.now();
+  assert.equal(await pc.turn(), 0);
+  assert.ok(Date.now() - from < 3500);
+  assert.equal(c.woken, 1);
+  await pc.turn();
+  assert.equal(c.ran.at(-1), 'Close');
 });

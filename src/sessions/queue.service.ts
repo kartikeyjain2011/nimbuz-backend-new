@@ -14,7 +14,7 @@ import { StoresService } from '../stores/stores.service';
 import { TrialService } from '../subscriptions/trial.service';
 import { UsersService } from '../users/users.service';
 import { ActivityLog } from '../activity/activity-log.service';
-import { assign, estimateWaits, KEEPS_PLACE, playTimes, sessionLeft, toMinutes, Turns, TYPICAL_SESSION_MS, UNPAID_MS, UNPAID_WINDOW_MS, type RigLoad, type Waiting } from './play.rules';
+import { assign, estimateWaits, KEEPS_PLACE, playTimes, sessionLeft, toMinutes, Turns, TYPICAL_SESSION_MS, UNPAID_MS, UNPAID_WINDOW_MS, type CardLoad, type FreeRig, type RigLoad, type Waiting } from './play.rules';
 import { UsageService, type Usage } from './usage.service';
 
 const OPEN = ['waiting', 'ready'] as const;
@@ -267,8 +267,8 @@ export class QueueService implements OnModuleDestroy {
 
     // the free machines (locked), what is in use, and the first few of every plan: there are only so many machines.
     // Of players who take turns in a game only the first counts, and none while it is being played: they don't hold up the others
-    const [now] = await tx.$queryRaw<{ free: { name: string; tier: PlanId }[] | null; busy: number; trials: number; waiting: Waiting[] | null }[]>`
-      WITH free AS MATERIALIZED (SELECT "name", "tier", "statusAt" FROM "Rig" WHERE "regionId" = ${regionId} AND "status" = 'free' ORDER BY "statusAt", "name" FOR NO KEY UPDATE),
+    const [now] = await tx.$queryRaw<{ free: FreeRig[] | null; loads: CardLoad[] | null; busy: number; trials: number; waiting: Waiting[] | null }[]>`
+      WITH free AS MATERIALIZED (SELECT "name", "tier", "statusAt", "node", "card" FROM "Rig" WHERE "regionId" = ${regionId} AND "status" = 'free' ORDER BY "statusAt", "name" FOR NO KEY UPDATE),
       used AS (
         SELECT e."kind" = 'trial' OR s."trialPassId" IS NOT NULL AS trial
         FROM "Rig" r LEFT JOIN "QueueEntry" e ON e."id" = r."queueEntryId" LEFT JOIN "PlaySession" s ON s."id" = r."sessionId"
@@ -279,11 +279,12 @@ export class QueueService implements OnModuleDestroy {
       line AS (
         SELECT *, row_number() OVER (PARTITION BY "kind", "plan" ORDER BY "priority" DESC, "queuedAt", "id") AS n
         FROM here WHERE same = 1 OR NOT ${this.takesTurns(Prisma.sql`here`)})
-      SELECT (SELECT jsonb_agg(jsonb_build_object('name', "name", 'tier', "tier") ORDER BY "statusAt", "name") FROM free) AS free,
+      SELECT (SELECT jsonb_agg(jsonb_build_object('name', "name", 'tier', "tier", 'node', "node", 'card', "card") ORDER BY "statusAt", "name") FROM free) AS free,
+        (SELECT jsonb_agg(jsonb_build_object('node', c."node", 'card', c."card", 'players', c.n)) FROM (SELECT "node", "card", count(*)::int AS n FROM "Rig" WHERE "node" IS NOT NULL AND "status" IN ('held', 'in_use') GROUP BY 1, 2) c) AS loads,
         (SELECT count(*) FROM used)::int AS busy, (SELECT count(*) FROM used WHERE trial)::int AS trials,
         (SELECT jsonb_agg(jsonb_build_object('id', "id", 'kind', "kind", 'plan', "plan", 'game', "gameSlug") ORDER BY "priority" DESC, "queuedAt", "id") FROM line WHERE n <= (SELECT count(*) FROM free)) AS waiting`;
     if (!now.free || !now.waiting) return false;
-    const turns = assign(now.waiting, now.free, { seats: region.capacity - now.busy, trials: TRIAL.maxConcurrent - now.trials, onePerGame: this.onePerGame });
+    const turns = assign(now.waiting, now.free, { seats: region.capacity - now.busy, trials: TRIAL.maxConcurrent - now.trials, onePerGame: this.onePerGame }, now.loads ?? []);
     if (!turns.length) return false;
 
     const called = await tx.$queryRaw<{ id: string; userId: string; kind: string; trialPassId: string | null; gameSlug: string; rig: string; readyExpiresAt: Date; waited: number }[]>`

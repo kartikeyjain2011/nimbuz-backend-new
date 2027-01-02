@@ -6,6 +6,12 @@ const MIN = 60e3;
 /** The disk that games are installed on, with the right to write. Only the PC that installs games ever has it. */
 const WRITES = 'game-library-build';
 
+/** A PC whose stores don't get to their sign-in for this long is started as new, and not again before the second time is over. */
+const COLD_MS = 4 * MIN;
+const COLD_AGAIN_MS = 12 * MIN;
+/** So many at a time are started as new for it. */
+const HEAL = 3;
+
 /** Gathers the questions of many PCs for a moment and asks them as one. */
 export class Orders {
   #waiting = new Map();
@@ -73,6 +79,7 @@ export class Crew {
       const stop = new AbortController();
       const pc = this.make(name);
       pc.withdraw = () => this.withdraw(pc);
+      pc.anyway = () => this.storesDown();
       this.pcs.set(name, { pc, tier, stop, done: pc.run(AbortSignal.any([signal, stop.signal])) });
     }
     for (const [name, x] of this.pcs) {
@@ -86,7 +93,7 @@ export class Crew {
   report() {
     // never two at once, or an older one could arrive last
     const mine = (this.#reporting ?? Promise.resolve()).catch(() => {}).then(async () => {
-      const pcs = [...this.pcs.values()].map(({ pc, tier }) => ({ name: pc.name, tier, ready: pc.takesPlayers(), ...(pc.ip && { ip: pc.ip }), ...(pc.trouble && { note: pc.trouble.slice(0, 300) }) }));
+      const pcs = [...this.pcs.values()].map(({ pc, tier }) => ({ name: pc.name, tier, ready: pc.takesPlayers(), ...(pc.ip && { ip: pc.ip }), ...(pc.node && { node: pc.node }), ...(pc.card && { card: pc.card }), ...((pc.trouble || pc.cold) && { note: (pc.trouble || pc.cold).slice(0, 300) }) }));
       const r = await this.api('rigs/pool', { pcs });
       this.libraryChangedAt = r.libraryChangedAt ? Date.parse(r.libraryChangedAt) : 0;
       return r;
@@ -107,6 +114,29 @@ export class Crew {
     pc.withdrawn = false;
     return false;
   }
+
+  /**
+   * Is it the stores, or our look at them, and not the PCs? When more than a third of them don't get to a sign-in, Epic or Steam is
+   * down or has changed. Then the PCs stay in use (most games may still work), and none is started as new for it.
+   */
+  storesDown() {
+    const all = this.list(), cold = all.filter((p) => p.coldFor?.() >= MIN).length, down = cold > Math.max(4, all.length / 3);
+    if (down !== this.#down) this.log((this.#down = down) ? `the stores don't open on ${cold} of ${all.length} PCs: it isn't the PCs, they stay in use` : 'the stores open again');
+    return down;
+  }
+  #down = false;
+
+  /** One that can't open its stores gets no player (Pc.takesPlayers); if that lasts, it is started as new. */
+  #heal() {
+    if (this.storesDown()) return;
+    const now = this.now(), room = HEAL - this.list().filter((p) => p.wants === 'fresh' || p.state === 'resetting').length;
+    for (const p of this.list().filter((x) => x.state === 'free' && !x.wants && x.coldFor?.() >= COLD_MS && now - (this.#healed.get(x.name) ?? -Infinity) >= COLD_AGAIN_MS).slice(0, Math.max(0, room))) {
+      p.wants = 'fresh';
+      this.#healed.set(p.name, now);
+      this.log(`${p.name} starts as new: ${p.cold}`);
+    }
+  }
+  #healed = new Map();
 
   /** New games: which PC looks for them, and which have to start again to see them. */
   async #library() {
@@ -153,6 +183,7 @@ export class Crew {
   async turn(signal) {
     this.#muster(signal);
     await this.report();
+    this.#heal();
     await this.#library().catch((e) => this.log(`game list: ${e.message}`));
   }
 

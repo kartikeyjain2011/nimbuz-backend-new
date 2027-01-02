@@ -46,6 +46,8 @@ export type LaunchFacts = {
   owns?: string[] | null;
   /** the session is over and everything it opened is closed */
   cleaned?: boolean;
+  /** how often the store's sign-in was loaded again. Missing = this PC's helper can't do that yet */
+  reloads?: number;
 };
 
 export type LaunchStateName = 'queued' | 'opening' | 'sign_in' | 'starting' | 'running' | 'closed' | 'failed';
@@ -72,16 +74,19 @@ const AT_ONCE_S = 20;
  *  right after; one that goes through a second launcher for it (`needs`) takes longer. */
 const RESTART_S = 2;
 const RESTART_THROUGH_LAUNCHER_S = 6;
-/** Rockstar's, EA's and Ubisoft's launchers start the game a second time, in their own time. */
+/** Rockstar's, EA's and Ubisoft's launchers start the game a second time, in their own time. Longer while the player signs in there. */
 const HANDOVER_S = 90;
+const HANDOVER_SIGN_IN_S = 300;
 const LAUNCHER_S = 60;
 const SIGN_IN_S = 300;
 const START_S = 240;
 /** The player closed the store or signed out before the game ran. A store that updates itself is back sooner. */
 const STORE_GONE_S = 1;
 const SIGNED_OUT_S = 1;
-/** The second store may open itself anew after an update of its own. */
+/** The second store may open itself anew after an update of its own. Rockstar's renews itself at nearly every start here, because a PC
+ *  forgets it again, and is away for longer. */
 const SECOND_S = 8;
+const SECOND_ROCKSTAR_S = 45;
 /** Longer than this at the installers, and the store waits for something that never comes. Seen on 25 December 2026: one that
  *  wanted administrator rights, which a player doesn't have. */
 const INSTALLING_S = 60;
@@ -102,8 +107,10 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
   const restart = l.needs ? RESTART_THROUGH_LAUNCHER_S : RESTART_S;
   const reopening = typeof f.ranSeconds === 'number' && (f.goneSeconds ?? 0) < restart;
   if (!playing && !reopening) {
-    if ((f.launcherGone ?? 0) >= STORE_GONE_S) return { state: 'closed', reason: 'store_closed' };
-    if ((f.signedOut ?? 0) >= SIGNED_OUT_S) return { state: 'closed', reason: 'signed_out' };
+    // one who closed the store while playing and the game now closed the game: that is what they hear
+    const played = typeof f.ranSeconds === 'number';
+    if ((f.launcherGone ?? 0) >= STORE_GONE_S) return played ? { state: 'closed' } : { state: 'closed', reason: 'store_closed' };
+    if ((f.signedOut ?? 0) >= SIGNED_OUT_S) return played ? { state: 'closed' } : { state: 'closed', reason: 'signed_out' };
   }
 
   if (playing) return { state: l.state === 'running' || (f.aliveSeconds ?? 0) >= STARTED_S ? 'running' : 'starting' };
@@ -115,8 +122,11 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
   if (f.other) return { state: 'failed', reason: 'other_game' };
 
   if (typeof f.ranSeconds === 'number') {
-    const wait = l.needs && l.state !== 'running' && f.ranSeconds < AT_ONCE_S ? HANDOVER_S : restart;
-    if ((f.goneSeconds ?? 0) < wait) return { state: l.state === 'running' ? 'running' : 'starting' };
+    // one that was only there for a moment and belongs to a second store as well has gone to that store, which starts it again. It
+    // doesn't matter that it was called "running" before: some take ten seconds to go there
+    const handsOver = !!l.needs && f.ranSeconds < AT_ONCE_S;
+    const wait = handsOver ? (f.asks === 'account' ? HANDOVER_SIGN_IN_S : HANDOVER_S) : restart;
+    if ((f.goneSeconds ?? 0) < wait) return { state: l.state === 'running' && !handsOver ? 'running' : 'starting' };
     // nobody is watching: don't open a game for an empty chair. They can open it again when they're back
     if (f.ranSeconds >= AT_ONCE_S || !l.there) return { state: 'closed' };
     return l.attempt < 2 ? { state: 'opening', again: true } : { state: 'failed', reason: 'closed_at_once' };
@@ -124,7 +134,7 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
 
   if (f.signedIn === false && f.launcherUp) return l.signInSeconds >= SIGN_IN_S ? { state: 'failed', reason: 'no_sign_in' } : { state: 'sign_in' };
   // closed before it started the game: they can try again right away instead of waiting for nothing
-  if (f.second && (f.secondGone ?? 0) >= SECOND_S) return { state: 'failed', reason: 'second_closed' };
+  if (f.second && (f.secondGone ?? 0) >= (f.second === 'rockstar' ? SECOND_ROCKSTAR_S : SECOND_S)) return { state: 'failed', reason: 'second_closed' };
   if ((f.installing ?? 0) >= INSTALLING_S) return { state: 'failed', reason: 'did_not_start' };
   // the player's answer or a download takes as long as it takes; a session without a game ends by itself anyway
   if (f.updating || f.asks) return { state: 'starting' };
@@ -134,6 +144,16 @@ export function nextStep(l: Launch, f: LaunchFacts): Step {
   if (l.tells && typeof f.signedIn !== 'boolean' && waited < LAUNCHER_S) return { state: 'opening' }; // it is still finding out
   return waited >= START_S ? { state: 'failed', reason: 'did_not_start' } : { state: 'starting' };
 }
+
+/** The sign-in can be loaded again this often: Epic's takes five seconds, and every load is one more visit to its robot check. */
+export const RELOAD_EVERY_S = 15;
+type Reloads = { state: LaunchStateName; reloadsAsked: number; reloadsDone: number | null; signedInAt: Date | null };
+/** Can the player load the store's sign-in again right now? Only while that sign-in is open and nobody has used it, and on a PC that can do it. */
+export const reloadAnswer = (l: Reloads, secondsSinceLast: number | null): 'yes' | 'not_now' | 'too_soon' => {
+  if (l.state !== 'sign_in' || l.signedInAt || l.reloadsDone === null) return 'not_now';
+  // asked and not done yet counts as "too soon" as well; should the PC never do it, the player can ask again
+  return secondsSinceLast !== null && secondsSinceLast < RELOAD_EVERY_S ? 'too_soon' : 'yes';
+};
 
 /** For the player: one sentence, and what they can do. */
 export function launchMessage(state: LaunchStateName, reason: string | null, launcher: string, title: string, other?: string | null, tells = true, asks?: string | null, verified = false, second = 'another store'): string {

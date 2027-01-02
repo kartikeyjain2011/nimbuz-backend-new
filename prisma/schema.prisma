@@ -495,6 +495,10 @@ model GameLaunch {
   reopenedAt    DateTime?   @db.Timestamptz(3)
   signInSince   DateTime?   @db.Timestamptz(3)
   signInSeconds Int         @default(0)
+  /// the player asked for the store's sign-in once more: how often, and when last; and how often the PC has done it (empty = it can't)
+  reloadsAsked  Int         @default(0)
+  reloadAskedAt DateTime?   @db.Timestamptz(3)
+  reloadsDone   Int?
   /// the game ran for the first time in this session, and the program that did
   runningAt     DateTime?   @db.Timestamptz(3)
   program       String?
@@ -575,6 +579,9 @@ model Rig {
   publicIp      String?
   /// its own address, when it isn't built from the public IP
   streamUrl     String?
+  /// the server and the graphics card it is on right now: players are spread over them
+  node          String?
+  card          String?
   /// failed starts in a row; it rests until retryAt before anyone gets it again
   failures      Int          @default(0)
   retryAt       DateTime?    @db.Timestamptz(3)
@@ -706,6 +713,7 @@ model PlaySession {
   vmName       String? // the machine (Rig.name)
   vmIp         String?
   vmNode       String?
+  vmCard       String? // the graphics card on that server
   streamUrl    String?
   /// what went wrong, for support; players get a plain message instead
   failReason   String?

@@ -5,7 +5,7 @@ import { COMPANIONS, launcherFrom, LAUNCHERS, storePage } from '../games/launch-
 import { pixels, PLANS } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { retrying, type Tx } from '../prisma/sql';
-import { isInside, launchMessage, nextStep, storeStartedIt, tellsSignIn, type LaunchFacts } from './launch.rules';
+import { isInside, launchMessage, nextStep, reloadAnswer, storeStartedIt, tellsSignIn, type LaunchFacts } from './launch.rules';
 
 /** What a machine is told. It checks every part against its own launcher's records before it does anything. */
 /** After a session: is every launcher signed out? `left` names places, never what is in them. */
@@ -25,6 +25,8 @@ export type RigOrder =
       link: string;
       path: string;
     }
+  /** the store's sign-in once more, with a new page. `n`: the how-manieth time, so that the same order does it once */
+  | { do: 'reload'; id: string; attempt: number; n: number }
   | { do: 'close'; id: string };
 
 type Row = GameLaunch & { install: GameInstall; session: { id: string; userId: string; regionId: string; gameSlug: string; status: string; runningAt: Date | null; connectedAt: Date | null; lastSeenAt: Date | null; awayNotedAt: Date | null; game: { title: string } } };
@@ -82,8 +84,8 @@ export class LaunchService {
       orderBy: [{ launcher: 'asc' }, { path: 'asc' }, { productId: 'asc' }],
     });
     const of = (launcher: GameLauncher) => games.filter((g) => g.launcher === launcher).map(({ launcher: _, sizeBytes, ...g }) => ({ ...g, sizeBytes: String(sizeBytes ?? 0) }));
-    // the most this PC ever shows, whoever plays on it; the player's own plan is in their pass
-    return { publicIp: rig.publicIp, picture: { ...pixels(PLANS[rig.tier].maxResolution), fps: PLANS[rig.tier].maxFps }, epic: of('epic'), ubisoft: of('ubisoft') };
+    // the most this PC ever shows, whoever plays on it; the player's own plan is in their pass. `now`: for its clock
+    return { now: Date.now(), publicIp: rig.publicIp, picture: { ...pixels(PLANS[rig.tier].maxResolution), fps: PLANS[rig.tier].maxFps }, epic: of('epic'), ubisoft: of('ubisoft') };
   }
 
   /** The same question for many machines at once. Only those with something to do are in the answer; most of them are empty. */
@@ -133,6 +135,7 @@ export class LaunchService {
           // game starts before someone signs in. A page that never comes ends the session, and that closes it again
           if (l.state === 'queued') return l.session.connectedAt || (tellsSignIn(l.install.launcher) && seconds(l.requestedAt, now) < 60) ? { order: await this.hand(tx, l, now), watch: l.id } : { order: null, watch: null };
           if (facts?.id === l.id && facts.attempt === l.attempt) return this.learn(tx, l, facts, now);
+          if (reloadDue(l)) return { order: reload(l), watch: l.id };
           const silent = l.state === 'opening' && seconds(l.reportedAt ?? l.openedAt, now) * 1000 >= SILENT_MS;
           return { order: silent ? order(l) : null, watch: l.id };
         }
@@ -195,7 +198,10 @@ export class LaunchService {
     if ((l.state === 'failed' || l.state === 'closed') && !f.program) return { order: null, watch: l.id };
 
     // signing in is the player's time, not the game's
-    const signing = f.signedIn === false && f.launcherUp === true && !f.program;
+    // it is counted from when it began, not added up look by look: rounded parts made four minutes out of five. The store that is
+    // being loaded again is still the sign-in: that gives no more time
+    const loading = !!l.reloadAskedAt && !!l.signInSince && f.signedIn !== true && !f.program && (reloadDue(l) || seconds(l.reloadAskedAt, now) < 30);
+    const signing = loading || (f.signedIn === false && f.launcherUp === true && !f.program);
     const signInSeconds = l.signInSeconds + (l.signInSince ? seconds(l.signInSince, now) : 0);
     const step = nextStep({ state: l.state, attempt: l.attempt, needs: l.install.needs[0] ?? null, openedSeconds: seconds(l.reopenedAt ?? l.openedAt, now), signInSeconds, there: !l.session.awayNotedAt && seconds(l.session.lastSeenAt ?? now, now) < AWAY_S, tells: tellsSignIn(l.install.launcher) }, f);
     const program = f.program ?? l.program;
@@ -208,8 +214,8 @@ export class LaunchService {
         reportedAt: now,
         asks: step.state === 'starting' ? (f.asks ?? null) : null,
         program: program?.slice(0, 500),
-        signInSeconds,
-        signInSince: signing ? now : null,
+        ...(signing ? { signInSince: l.signInSince ?? now } : { signInSeconds, signInSince: null }),
+        ...(typeof f.reloads === 'number' && { reloadsDone: f.reloads }),
         ...(step.reason === 'other_game' && { otherProgram: f.other!.slice(0, 500), otherTitle: other!.title }),
         ...(step.again && { attempt: l.attempt + 1, reopenedAt: now, signInSeconds: 0 }),
         ...(first && { runningAt: now }),
@@ -226,7 +232,9 @@ export class LaunchService {
       const ran = { program: program ?? null, expected: l.install.program, ...(step.reason === 'other_game' && { ranInstead: f.other!, ranInsteadTitle: other!.title }) };
       await this.events.add(tx, [this.event(type, l, { attempt: l.attempt, seconds: seconds(l.openedAt, now), ...ran }, step.reason)]);
     }
-    return { order: null, watch: l.id, closed: step.state === 'closed' };
+    // asked for while the sign-in was open, and it still is
+    const again = reloadDue(l) && (f.reloads ?? 0) < l.reloadsAsked && step.state === 'sign_in' && f.signedIn === false;
+    return { order: again ? reload(l) : null, watch: l.id, closed: step.state === 'closed' };
   }
 
   /** What the store's launcher said about the signed-in account. Next time the website knows before a machine is started. */
@@ -292,7 +300,32 @@ export class LaunchService {
       storeUrl: storePage(l.install.launcher, l.install.productId, l.session.game.title),
       /** nothing is counted before the store has started the game */
       free: !l.session.runningAt,
+      /** the store's own sign-in is open, and can be loaded again right now (POST /sessions/:id/reload-store) */
+      canReload: l.session.status === 'running' && reloadAnswer(l, since(l.reloadAskedAt)) === 'yes',
     };
+  }
+
+  /**
+   * "Load the sign-in again": Epic tells people to refresh its page, and there is no other way to do that in our window. The same
+   * session, the same five minutes. The PC does it at its next question, which is within three seconds.
+   */
+  async reloadStore(userId: string, sessionId: string) {
+    const s = await this.prisma.playSession.findUnique({ where: { id: sessionId }, select: { userId: true } });
+    if (!s || s.userId !== userId) throw new NotFoundException('Session not found');
+    await retrying(() =>
+      this.prisma.$transaction(async (tx) => {
+        // the same lock as the PC's reports: nobody signs in between the look and the order
+        const [l] = await tx.$queryRaw<{ id: string; state: GameLaunch['state']; reloadsAsked: number; reloadsDone: number | null; signedInAt: Date | null; ago: number | null; attempt: number; rigName: string; launcher: string; title: string; gameSlug: string; regionId: string; live: boolean }[]>`
+          SELECT l."id", l."state"::text AS state, l."reloadsAsked", l."reloadsDone", l."signedInAt", extract(epoch FROM clock_timestamp() - l."reloadAskedAt")::float8 AS ago, l."attempt", l."rigName", i."launcher"::text AS launcher, i."title", s."gameSlug", s."regionId", s."status" = 'running' AS live
+          FROM "GameLaunch" l JOIN "PlaySession" s ON s."id" = l."sessionId" JOIN "GameInstall" i ON i."id" = l."installId" WHERE l."sessionId" = ${sessionId} FOR NO KEY UPDATE OF l`;
+        const answer = l?.live ? reloadAnswer(l, l.ago) : 'not_now';
+        if (answer === 'not_now') throw new ConflictException({ code: 'NOT_NOW', message: "There is no sign-in open that could be loaded again." });
+        if (answer === 'too_soon') throw new ConflictException({ code: 'TOO_SOON', message: 'It was loaded a moment ago. Please wait a few seconds.' });
+        await tx.$executeRaw`UPDATE "GameLaunch" SET "reloadsAsked" = "reloadsDone" + 1, "reloadAskedAt" = clock_timestamp(), "updatedAt" = clock_timestamp() WHERE "id" = ${l.id}`;
+        await this.events.add(tx, [{ type: 'launch.reloaded', userId, regionId: l.regionId, sessionId, rigName: l.rigName, gameSlug: l.gameSlug, data: { asked: l.title, launcher: l.launcher, attempt: l.attempt, times: l.reloadsDone! + 1 } }]);
+      }),
+    );
+    return this.view(sessionId);
   }
 
   /** "Try again": the same copy once more. Pressing it twice opens it once. */
@@ -305,6 +338,11 @@ export class LaunchService {
     return this.view(sessionId);
   }
 }
+
+const since = (at: Date | null) => (at ? (Date.now() - at.getTime()) / 1000 : null);
+/** The player asked for the sign-in once more, this PC hasn't done it yet, and the sign-in is still there to be loaded again. */
+const reloadDue = (l: Row) => l.reloadsDone !== null && l.reloadsDone < l.reloadsAsked && l.state === 'sign_in' && !l.signedInAt;
+const reload = (l: Row): RigOrder => ({ do: 'reload', id: l.id, attempt: l.attempt, n: l.reloadsAsked });
 
 const order = (l: Row): RigOrder => ({
   do: 'open',

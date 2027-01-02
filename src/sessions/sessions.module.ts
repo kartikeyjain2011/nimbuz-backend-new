@@ -141,6 +141,16 @@ export class SessionsController {
     return this.launches.retry(userId, id);
   }
 
+  /**
+   * "Load the sign-in again": the store's window at its sign-in is closed and opened anew, in the same session and within the same five
+   * minutes. 409 NOT_NOW when no sign-in is open, 409 TOO_SOON within 15 seconds of the last time.
+   */
+  @Post('sessions/:id/reload-store')
+  @HttpCode(200)
+  reloadStore(@CurrentUser() { userId }: AuthUser, @Param('id') id: string) {
+    return this.launches.reloadStore(userId, id);
+  }
+
   @Post('sessions/:id/end')
   end(@CurrentUser() { userId }: AuthUser, @Param('id') id: string, @Body() dto?: EndSessionDto) {
     return this.sessions.end(userId, id, dto?.reason);
