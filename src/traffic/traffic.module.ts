@@ -1,8 +1,8 @@
-import { ConflictException, Controller, Get, HttpCode, Module, Post, Query, UseGuards } from '@nestjs/common';
+import { ConflictException, Controller, Get, HttpCode, Module, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsDateString, IsIn, IsInt, IsNumber, IsOptional, Max, Min } from 'class-validator';
-import { AdminGuard } from '../common/admin.guard';
+import { ForTheTeam } from '../common/admin.guard';
 import { TrafficService } from './traffic.service';
 import type { Unit } from './traffic.sql';
 
@@ -25,7 +25,7 @@ class HistoryDto {
 /** When Nimbus is used and how many machines that takes, for the accounts in ADMIN_USER_IDS. */
 @ApiTags('traffic')
 @ApiBearerAuth()
-@UseGuards(AdminGuard)
+@ForTheTeam()
 @Controller('infra/traffic')
 export class TrafficController {
   constructor(private readonly traffic: TrafficService) {}
@@ -52,5 +52,5 @@ export class TrafficController {
   }
 }
 
-@Module({ controllers: [TrafficController], providers: [TrafficService, AdminGuard], exports: [TrafficService] })
+@Module({ controllers: [TrafficController], providers: [TrafficService], exports: [TrafficService] })
 export class TrafficModule {}

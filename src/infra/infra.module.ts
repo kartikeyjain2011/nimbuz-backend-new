@@ -1,4 +1,4 @@
-import { Body, ConflictException, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, Param, Post, Req, type RawBodyRequest } from '@nestjs/common';
+import { Body, ConflictException, Controller, Get, Global, Headers, HttpCode, Module, Param, Post, Req, type RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import { InventoryService } from './inventory.service';
 import { ConfigService } from '@nestjs/config';
@@ -8,7 +8,8 @@ import { Type } from 'class-transformer';
 import { PlanId } from '@prisma/client';
 import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
 import { ActivityLog } from '../activity/activity-log.service';
-import { CurrentUser, Public, type AuthUser } from '../auth/auth';
+import { Public } from '../auth/auth';
+import { ForTheTeam } from '../common/admin.guard';
 import { MailService } from '../mail/mail.service';
 import { InventoryPullerService } from './inventory-puller.service';
 import { KubeService } from './kube.service';
@@ -152,15 +153,10 @@ export class InfraController {
     private readonly launches: LaunchService,
   ) {}
 
-  private admin(userId: string) {
-    const admins = (this.config.get<string>('ADMIN_USER_IDS') ?? '').split(',').map((s) => s.trim());
-    if (!admins.includes(userId)) throw new ForbiddenException();
-  }
-
   /** Admin: VM pool per region/tier + cluster nodes. */
+  @ForTheTeam()
   @Get('pool')
-  async poolStatus(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  async poolStatus() {
     const [capacity, nodes] = await Promise.all([this.pool.capacity(), this.kube.enabled ? this.kube.nodes() : Promise.resolve([])]);
     return {
       connected: this.kube.enabled,
@@ -170,17 +166,17 @@ export class InfraController {
   }
 
   /** Admin: force a pool reconcile now. */
+  @ForTheTeam()
   @Post('pool/reconcile')
-  async reconcile(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  async reconcile() {
     await this.pool.reconcile();
     return this.pool.capacity();
   }
 
   /** Admin: every VM in the namespace, with its pool labels and NVMesh volumes — pick which ones to adopt. */
+  @ForTheTeam()
   @Get('vms')
-  async vms(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  async vms() {
     const vms = await this.kube.listVMs('');
     return vms.map((vm) => {
       const spec = vm.spec.template as { spec?: { volumes?: { name: string; persistentVolumeClaim?: { claimName: string }; dataVolume?: { name: string } }[] } } | undefined;
@@ -199,16 +195,16 @@ export class InfraController {
   }
 
   /** Admin: add an existing VM to the pool (labels only — disks and installed games untouched). */
+  @ForTheTeam()
   @Post('pool/adopt')
-  adopt(@CurrentUser() { userId }: AuthUser, @Body() dto: AdoptDto) {
-    this.admin(userId);
+  adopt(@Body() dto: AdoptDto) {
     return this.pool.adopt(dto.name, dto.region, dto.tier, dto.publicIp);
   }
 
   /** Admin: take a VM out of the pool. */
+  @ForTheTeam()
   @Post('pool/remove')
-  async remove(@CurrentUser() { userId }: AuthUser, @Body() dto: VerifyNameDto) {
-    this.admin(userId);
+  async remove(@Body() dto: VerifyNameDto) {
     await this.pool.unadopt(dto.name);
     return { ok: true };
   }
@@ -226,41 +222,41 @@ export class InfraController {
   }
 
   /** Admin: fetch installed games from every configured rig now (normally runs in the background on a timer). */
+  @ForTheTeam()
   @Post('inventory/refresh')
   @HttpCode(200)
-  async refreshInventory(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  async refreshInventory() {
     if (!this.puller.enabled) return { enabled: false, hint: 'Set INVENTORY_PULL_TARGETS, or install the agent on the machine (nimbuz-library.ps1 -Action Install)' };
     return { enabled: true, results: await this.puller.pullAll() };
   }
 
   /** Admin: the game library, its last scans, and what a person should look at (unclear matches, games that can't start). */
+  @ForTheTeam()
   @Get('inventory')
-  async reports(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  async reports() {
     return { ...(await this.inventoryService.overview()), backgroundFetch: { enabled: this.puller.enabled, last: this.puller.last } };
   }
 
   /** Admin: say which game an installed copy is. Stays that way, whatever later scans find. */
+  @ForTheTeam()
   @Post('inventory/:id/game')
   @HttpCode(200)
-  assignGame(@CurrentUser() { userId }: AuthUser, @Param('id') id: string, @Body() dto: AssignGameDto) {
-    this.admin(userId);
+  assignGame(@Param('id') id: string, @Body() dto: AssignGameDto) {
     return this.inventoryService.assign(id, dto.game ?? null);
   }
 
   /** Admin: is email working? Transport, queue counts, last sent mail and recent errors. */
+  @ForTheTeam()
   @Get('mail/status')
-  mailStatus(@CurrentUser() { userId }: AuthUser) {
-    this.admin(userId);
+  mailStatus() {
     return this.mail.status();
   }
 
   /** Admin: send a test email (goes through the outbox like a real receipt). */
+  @ForTheTeam()
   @Post('mail/test')
   @HttpCode(200)
-  async mailTest(@CurrentUser() { userId }: AuthUser, @Body() dto: MailTestDto) {
-    this.admin(userId);
+  async mailTest(@Body() dto: MailTestDto) {
     const key = `test:${Date.now()}`;
     await this.mail.sendOnce(key, { to: dto.to, subject: 'Nimbus test email', html: '<p>If you can read this, Nimbus email delivery is working.</p>', text: 'If you can read this, Nimbus email delivery is working.' });
     return { key, status: await this.mail.status() };
@@ -348,6 +344,6 @@ export class InfraController {
 @Module({
   controllers: [InfraController],
   providers: [KubeService, VmPoolService, RigsService, StreamTokenService, InventoryService, InventoryPullerService, RigReportService, LaunchService, StreamPassService, StreamGatewayService, PcLoadService],
-  exports: [KubeService, VmPoolService, RigsService, StreamTokenService, LaunchService],
+  exports: [KubeService, VmPoolService, RigsService, StreamTokenService, LaunchService, PcLoadService, InventoryService],
 })
 export class InfraModule {}

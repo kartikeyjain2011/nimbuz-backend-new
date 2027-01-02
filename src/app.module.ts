@@ -15,7 +15,7 @@ import { RedisModule, RedisService, UpstashThrottlerStorage } from './redis/redi
 import { TurnstileModule } from './common/turnstile.service';
 import { PrismaModule, PrismaService } from './prisma/prisma.service';
 import { ActivityModule } from './activity/activity-log.service';
-import { ReportModule } from './activity/report.module';
+import { ConsoleModule } from './console/console.module';
 import { SessionsModule } from './sessions/sessions.module';
 import { StatsModule } from './stats/stats.module';
 import { StoresModule } from './stores/stores.module';
@@ -63,7 +63,7 @@ class HealthController {
     SubscriptionsModule,
     StatsModule,
     SessionsModule,
-    ReportModule,
+    ConsoleModule,
     TrafficModule,
   ],
   controllers: [HealthController],

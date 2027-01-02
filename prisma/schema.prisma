@@ -21,6 +21,10 @@ model User {
   dateOfBirth DateTime? @db.Date
   /// not a customer: left out of the traffic numbers. Set by itself for test addresses (see the traffic migration)
   isTest      Boolean  @default(false)
+  /// the team keeps this account from playing and buying. By whom: their user id
+  blockedAt   DateTime? @db.Timestamptz(3)
+  blockedWhy  String?
+  blockedBy   String?
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
 
@@ -587,6 +591,10 @@ model Rig {
   failures      Int          @default(0)
   retryAt       DateTime?    @db.Timestamptz(3)
   note          String?
+  /// out of service, by the team: it is never free (the database sees to that). By whom: their user id
+  outSince      DateTime?    @db.Timestamptz(3)
+  outWhy        String?
+  outBy         String?
   /// managed: the stream manager named it
   seenAt        DateTime?    @db.Timestamptz(3)
   /// what the machine last said about itself. A change nobody made is written to the log as tampering

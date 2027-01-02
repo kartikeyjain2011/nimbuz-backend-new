@@ -1,9 +1,8 @@
-import { BadRequestException, Controller, ForbiddenException, Get, Param, Post, Query } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { BadRequestException, Controller, Get, Param, Query } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsBooleanString, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
-import { CurrentUser, Public, type AuthUser } from '../auth/auth';
+import { Public } from '../auth/auth';
 import { GamesService, type Feed } from './games.service';
 
 class ListQuery {
@@ -23,10 +22,7 @@ const FEEDS: Feed[] = ['popular', 'new', 'top', 'upcoming'];
 @ApiTags('games')
 @Controller('games')
 export class GamesController {
-  constructor(
-    private readonly games: GamesService,
-    private readonly config: ConfigService,
-  ) {}
+  constructor(private readonly games: GamesService) {}
 
   @Public()
   @Get()
@@ -53,13 +49,5 @@ export class GamesController {
   @Get(':slug/buy')
   buy(@Param('slug') slug: string) {
     return this.games.buyOptions(slug);
-  }
-
-  /** Admin-only full resync. ADMIN_USER_IDS is a comma-separated list of Clerk user ids. */
-  @Post('sync')
-  sync(@CurrentUser() { userId }: AuthUser) {
-    const admins = (this.config.get<string>('ADMIN_USER_IDS') ?? '').split(',').map((s) => s.trim());
-    if (!admins.includes(userId)) throw new ForbiddenException();
-    return this.games.syncAll();
   }
 }

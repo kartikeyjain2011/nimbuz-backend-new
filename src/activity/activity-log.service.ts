@@ -66,7 +66,8 @@ export type ActivityType =
   | 'tamper.game_mismatch'
   | 'tamper.clock_jump'
   | 'tamper.metric_gap'
-  | 'admin.viewed';
+  | 'admin.viewed'
+  | 'admin.acted';
 
 export type NewActivity = {
   type: ActivityType;
@@ -129,6 +130,11 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly config: ConfigService,
     private readonly metrics: MetricsService,
   ) {}
+
+  /** Connected to the topic right now. */
+  get onTopic() {
+    return this.connected;
+  }
 
   get kafka() {
     return kafkaEnabled(this.config);

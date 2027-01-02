@@ -195,5 +195,5 @@ export class SessionsController {
   }
 }
 
-@Module({ imports: [StatsModule], controllers: [SessionsController], providers: [QueueService, SessionsService, LinkService, UsageService, PlayWorker, OwnPlaceGuard] })
+@Module({ imports: [StatsModule], controllers: [SessionsController], providers: [QueueService, SessionsService, LinkService, UsageService, PlayWorker, OwnPlaceGuard], exports: [QueueService, SessionsService] })
 export class SessionsModule {}

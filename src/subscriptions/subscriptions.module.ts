@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, NotFoundException, Param, Post, Query, Req, Res, ServiceUnavailableException, type RawBodyRequest } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Global, Headers, HttpCode, Module, NotFoundException, Param, Post, Req, Res, ServiceUnavailableException, type RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PlanId } from '@prisma/client';
-import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { WaitlistService } from '../waitlist/waitlist.service';
 import type { Request, Response } from 'express';
 import { InvoiceService } from '../invoices/invoice.service';
@@ -34,17 +34,6 @@ class CheckoutDto {
 
 class ClaimDto {
   @IsOptional() @IsString() turnstileToken?: string;
-}
-
-class ApproveDto {
-  /** specific waitlist entry ids … */
-  @IsOptional() @IsArray() @IsString({ each: true }) ids?: string[];
-  /** … or the next N reserved spots in order */
-  @IsOptional() @IsInt() @Min(1) @Max(1000) next?: number;
-}
-
-class InviteDto {
-  @IsArray() @ArrayMaxSize(100) @IsEmail({}, { each: true }) emails!: string[];
 }
 
 class PlanFailedDto {
@@ -113,11 +102,6 @@ export class WaitlistController {
     private readonly config: ConfigService,
   ) {}
 
-  private admin(userId: string) {
-    const admins = (this.config.get<string>('ADMIN_USER_IDS') ?? '').split(',').map((s) => s.trim());
-    if (!admins.includes(userId)) throw new ForbiddenException();
-  }
-
   /**
    * The caller's reservation (if any) and how many spots are reserved overall.
    * Pre-launch (WAITLIST_MODE=true): a paying subscriber without a spot gets one here automatically.
@@ -130,30 +114,6 @@ export class WaitlistController {
     if (!sub || !activePlan(sub)) return mine;
     await this.waitlist.reserve(userId, heldPlan(userId, sub));
     return this.waitlist.me(userId);
-  }
-
-  /** Admin: every waitlist entry in spot order (?status=reserved|approved|failed). */
-  @Get('admin/entries')
-  entries(@CurrentUser() { userId }: AuthUser, @Query('status') status?: string) {
-    this.admin(userId);
-    return this.waitlist.list(status);
-  }
-
-  /** Admin: let people in — marks them approved, unlocks their dashboard and emails "you're in". */
-  @Post('admin/approve')
-  @HttpCode(200)
-  approve(@CurrentUser() { userId }: AuthUser, @Body() dto: ApproveDto) {
-    this.admin(userId);
-    if (!dto.ids?.length && !dto.next) throw new BadRequestException('Pass ids or next');
-    return this.waitlist.approve(dto);
-  }
-
-  /** Admin: Clerk invitations for people without a Nimbus account yet (they sign up, buy a plan, get a spot). */
-  @Post('admin/invite')
-  @HttpCode(200)
-  invite(@CurrentUser() { userId }: AuthUser, @Body() dto: InviteDto) {
-    this.admin(userId);
-    return this.waitlist.invite(dto.emails);
   }
 
   /** Already paying for a plan → reserve a spot with it, no second payment. */
@@ -308,6 +268,6 @@ export class SubscriptionsController {
 @Module({
   controllers: [SubscriptionsController, WaitlistController, TrialController],
   providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService, TrialService, PaymentsComparison],
-  exports: [SubscriptionsService, TrialService],
+  exports: [SubscriptionsService, TrialService, WaitlistService],
 })
 export class SubscriptionsModule {}

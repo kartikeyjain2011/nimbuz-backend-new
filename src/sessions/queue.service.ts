@@ -12,6 +12,7 @@ import { RedisService } from '../redis/redis.service';
 import { SubscriptionsService } from '../subscriptions/subscriptions.service';
 import { StoresService } from '../stores/stores.service';
 import { TrialService } from '../subscriptions/trial.service';
+import { refuseBlocked } from '../users/blocked';
 import { UsersService } from '../users/users.service';
 import { ActivityLog } from '../activity/activity-log.service';
 import { assign, estimateWaits, KEEPS_PLACE, playTimes, sessionLeft, toMinutes, Turns, TYPICAL_SESSION_MS, UNPAID_MS, UNPAID_WINDOW_MS, type CardLoad, type FreeRig, type RigLoad, type Waiting } from './play.rules';
@@ -103,7 +104,7 @@ export class QueueService implements OnModuleDestroy {
     // another region (~75 ms per question), so what counts is how often we wait for it, not how much we ask.
     const playing = started(this.refuseIfPlaying(this.prisma, userId));
     const [known, found, machines] = [started(this.games.known(slug)), started(this.prisma.region.findUnique({ where: { id: regionId } })), started(this.rigs.serving(regionId))];
-    await this.users.ensure(userId);
+    refuseBlocked(await this.users.ensure(userId));
     const hours = opts.trial ? null : started(this.usage.usage(userId));
     const tries = started(this.refuseEndlessTries(userId));
     await playing;

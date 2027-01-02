@@ -18,6 +18,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnAppli
       }),
       // interactive/batch transactions: wait longer to acquire a connection on cold starts
       transactionOptions: { maxWait: 10_000, timeout: 20_000 },
+      // why the team blocked somebody, and who did, is for the team alone: no answer to a player ever contains it
+      omit: { user: { blockedWhy: true, blockedBy: true } },
     });
   }
 

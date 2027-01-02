@@ -7,6 +7,7 @@ import { within } from '../outside/within';
 import { PrismaService } from '../prisma/prisma.service';
 import type { Tx } from '../prisma/sql';
 import { trialMark } from '../users/marks';
+import { refuseBlocked } from '../users/blocked';
 import { UsersService } from '../users/users.service';
 import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService, type RzOrder } from './razorpay.service';
@@ -45,6 +46,7 @@ export class TrialService {
 
   async checkout(userId: string) {
     const user = await this.users.ensure(userId);
+    refuseBlocked(user);
     const current = await this.prisma.trialPass.findFirst({ where: { userId, status: { in: ['unused', 'active'] }, expiresAt: { gt: new Date() } } });
     if (current) throw new BadRequestException({ code: 'TRIAL_ALREADY_OWNED', message: 'You already have a trial pass — use it first' });
     const p = trialPrice();

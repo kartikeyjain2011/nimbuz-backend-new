@@ -13,6 +13,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
+import { FOR_THE_TEAM } from '../common/admin.guard';
+import { ConsoleDoor } from '../common/console-door';
 import { within } from '../outside/within';
 
 export type AuthUser = { userId: string; sessionId?: string };
@@ -68,6 +70,15 @@ export class ClerkAuthGuard implements CanActivate {
     return (this.config.get<string>('CORS_ORIGINS') ?? 'http://localhost:3000').split(',').map((s) => s.trim()).filter(Boolean);
   }
 
+  /**
+   * What only the team may ask takes sign-ins made in the team's console and no others: one that leaks on the website is worth
+   * nothing there, and one from the console is worth nothing on the website. On a developer's machine both may be the same.
+   */
+  private get console() {
+    const own = (this.config.get<string>('CONSOLE_ORIGIN') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    return own.length || this.config.get('NODE_ENV') === 'production' ? own : this.origins;
+  }
+
   private keys?: Map<string, JsonWebKey>;
   /** Clerk's public keys by their id: what https://<frontend api>/.well-known/jwks.json says, in CLERK_JWKS. */
   private known(kid: string) {
@@ -80,9 +91,9 @@ export class ClerkAuthGuard implements CanActivate {
    * answer. Clerk has two keys, its own and the one of the service that takes over in an outage. Should it get new ones, or
    * for any other kind of token, Clerk's library does it all, which asks for the keys every five minutes.
    */
-  private async read(token: string) {
+  private async read(token: string, authorizedParties: string[]) {
     const { kid, cat } = decodeJwt(token).header as { kid: string; cat?: string };
-    const key = cat === undefined || cat === SESSION_TOKEN ? this.known(kid) : undefined, authorizedParties = this.origins;
+    const key = cat === undefined || cat === SESSION_TOKEN ? this.known(kid) : undefined;
     return key ? verifyJwt(token, { key, authorizedParties }) : verifyToken(token, { secretKey: this.config.getOrThrow('CLERK_SECRET_KEY'), authorizedParties });
   }
 
@@ -98,7 +109,11 @@ export class ClerkAuthGuard implements CanActivate {
     }
 
     try {
-      const claims = await this.read(token);
+      const team = this.reflector.getAllAndOverride<boolean>(FOR_THE_TEAM, [ctx.getHandler(), ctx.getClass()]);
+      const from = team ? this.console : this.origins;
+      const claims = await this.read(token, from);
+      // Clerk's library lets a token pass that doesn't say where it was made, and every one when the list is empty
+      if (team && !from.includes(claims.azp ?? '')) throw new Error('not made in the console');
       req.auth = { userId: claims.sub, sessionId: claims.sid };
       return true;
     } catch {
@@ -109,5 +124,5 @@ export class ClerkAuthGuard implements CanActivate {
 }
 
 @Global()
-@Module({ providers: [ClerkService], exports: [ClerkService] })
+@Module({ providers: [ClerkService, ConsoleDoor], exports: [ClerkService, ConsoleDoor] })
 export class AuthModule {}

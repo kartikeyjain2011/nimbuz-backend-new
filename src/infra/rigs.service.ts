@@ -218,6 +218,21 @@ export class RigsService implements OnModuleInit {
     return rig?.name ?? null;
   }
 
+  /**
+   * The team takes a machine out of service, or back in. Whoever plays on it plays on; the database keeps it from being free
+   * (trigger rig_out_of_service). Back in service it is free as soon as it is named again. Null = there is no such machine.
+   */
+  async outOfService(tx: Tx, name: string, out: { why: string; by: string } | null): Promise<{ regionId: string; status: string } | null> {
+    const [rig] = out
+      ? await tx.$queryRaw<{ regionId: string; status: string }[]>`
+          UPDATE "Rig" SET "outSince" = COALESCE("outSince", clock_timestamp()), "outWhy" = ${out.why}, "outBy" = ${out.by}, "updatedAt" = clock_timestamp(),
+            "statusAt" = CASE WHEN "status" = 'free' THEN clock_timestamp() ELSE "statusAt" END
+          WHERE "name" = ${name} RETURNING "regionId", "status"::text AS status`
+      : await tx.$queryRaw<{ regionId: string; status: string }[]>`
+          UPDATE "Rig" SET "outSince" = NULL, "outWhy" = NULL, "outBy" = NULL, "updatedAt" = clock_timestamp() WHERE "name" = ${name} RETURNING "regionId", "status"::text AS status`;
+    return rig ?? null;
+  }
+
   /* ---------- starting and stopping (KubeVirt) ---------- */
 
   /** Only one API process at a time talks to Kubernetes about a machine. */

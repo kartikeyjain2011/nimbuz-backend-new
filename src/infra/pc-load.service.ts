@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 
 /** What a GPU server says about its cards and the PCs on them (GET /pcs of the "cards" collector). */
-export type CardsAnswer = { cards?: { card: string; temperature?: number | null }[]; pcs?: { vm?: string; card?: string; use?: number | null; encoder?: number | null; memoryMiB?: number | null }[] };
+export type CardsAnswer = { cards?: { card: string; temperature?: number | null; use?: number | null; watts?: number | null }[]; pcs?: { vm?: string; card?: string; use?: number | null; encoder?: number | null; memoryMiB?: number | null }[] };
 export type PcLoad = { gpu: number | null; encoder: number | null; gpuMem: number | null; gpuTemp: number | null };
 
 const EVERY_MS = 10_000;
@@ -12,7 +12,7 @@ const EVERY_MS = 10_000;
 const FRESH_S = 7;
 const TIMEOUT_MS = 5_000;
 /** Processors of a PC by its size (stream-manager/pool.mjs). */
-const CPUS: Record<string, number> = { standard: 8, performance: 16 };
+export const CPUS: Record<string, number> = { standard: 8, performance: 16 };
 
 const within = (v: unknown, most: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= most ? v : null);
 
@@ -94,8 +94,20 @@ export class PcLoadService implements OnApplicationBootstrap, OnModuleDestroy {
       ON CONFLICT DO NOTHING`;
   }
 
-  /** Every server behind the name answers for its own cards. One that is silent doesn't take the others with it. */
+  private seen: { at: number; all: Promise<{ servers: CardsAnswer[]; cpu: Map<string, number> }> } | null = null;
+  /** Every card and every PC as they are now, played on or not. For the console: however many look, the servers are asked every few seconds. */
+  everything(names: string[]) {
+    if (!this.seen || Date.now() - this.seen.at > 4_000) this.seen = { at: Date.now(), all: Promise.all([this.ask().catch(() => []), this.cpu(names.map((vm) => ({ vm }))).catch(() => new Map<string, number>())]).then(([servers, cpu]) => ({ servers, cpu })) };
+    return this.seen.all;
+  }
+
   private async cards() {
+    return loadOf(await this.ask());
+  }
+
+  /** Every server behind the name answers for its own cards. One that is silent doesn't take the others with it. */
+  private async ask(): Promise<CardsAnswer[]> {
+    if (!this.config.get('CARDS_URL')) return [];
     const url = new URL(this.config.getOrThrow<string>('CARDS_URL'));
     const servers = await lookup(url.hostname, { all: true });
     const answers = await Promise.allSettled(
@@ -107,7 +119,7 @@ export class PcLoadService implements OnApplicationBootstrap, OnModuleDestroy {
         return (await res.json()) as CardsAnswer;
       }),
     );
-    return loadOf(answers.flatMap((a) => (a.status === 'fulfilled' ? [a.value] : [])));
+    return answers.flatMap((a) => (a.status === 'fulfilled' ? [a.value] : []));
   }
 
   /** Processor time of the last minutes in whole processors. Once a minute is all there is of it. */

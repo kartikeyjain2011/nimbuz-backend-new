@@ -29,7 +29,9 @@ npm run start:dev                   # http://localhost:4000  ·  docs at /docs
 | `RAZORPAY_WEBHOOK_SECRET` | Razorpay → Webhooks → `https://<api>/v1/webhooks/razorpay`, events as in `RZ_EVENTS` (`src/subscriptions/razorpay.service.ts`) |
 | `RAWG_API_KEY` | rawg.io/apidocs |
 | `KINGUIN_API_KEY` | Kinguin Integration → API key (optional; falls back to search links) |
-| `ADMIN_USER_IDS` | Clerk user ids allowed to call admin routes |
+| `ADMIN_USER_IDS` | Clerk user ids of our own team. They play as Performance, and only they get answers in the team's console |
+| `CONSOLE_ORIGIN` | Where the team's console is, e.g. `https://admin.example.com`. Everything under `/v1/infra/report`, `/v1/infra/control` and `/v1/infra/traffic` only takes sign-ins made there |
+| `CONSOLE_ACCESS_URL`, `CONSOLE_ACCESS_AUD` | The Cloudflare Access application in front of the console: `https://<team>.cloudflareaccess.com` and its audience tag. The console passes Access's signature on as `X-Console-Pass`. In production nobody gets in without these three |
 | `CORS_ORIGINS` | Website origin(s), comma-separated |
 
 ## Auth
@@ -56,7 +58,6 @@ await fetch(`${API}/v1/library`, { headers: { Authorization: `Bearer ${await get
 | `GET /v1/games/feed/:kind` | `popular` · `new` · `top` · `upcoming` from RAWG, imported into the catalog |
 | `GET /v1/games/:slug` | Full detail; refreshed from RAWG/Steam daily; unknown RAWG slugs are imported |
 | `GET /v1/games/:slug/buy` | Kinguin keys for your own Steam/Epic account |
-| `POST /v1/games/sync` | Admin: re-sync every game |
 | **Library** | |
 | `GET /v1/library?filter=all\|favorites\|recent` | Saved games |
 | `PUT /v1/library/:slug` | Add |

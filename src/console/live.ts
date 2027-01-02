@@ -1,7 +1,7 @@
 import type { PrismaService } from '../prisma/prisma.service';
 
 /** What somebody has to look at: false passes and signatures, a second account, a lock that was touched. */
-const SIGNALS = `(e."type" LIKE 'tamper.%' OR e."type" LIKE 'seat.%' OR e."type" LIKE 'security.%' OR e."type" = 'ownership.refused')`;
+export const SIGNALS = `(e."type" LIKE 'tamper.%' OR e."type" LIKE 'seat.%' OR e."type" LIKE 'security.%' OR e."type" = 'ownership.refused')`;
 
 /**
  * The system as it is at this moment, for the admins. One picture, read in a few milliseconds; the page asks again every few

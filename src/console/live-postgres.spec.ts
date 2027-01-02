@@ -5,8 +5,8 @@ import { PrismaClient } from '@prisma/client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PcLoadService } from '../infra/pc-load.service';
 import type { PrismaService } from '../prisma/prisma.service';
-import { ActivityLog } from './activity-log.service';
-import { ClientAddresses } from './client-addresses';
+import { ActivityLog } from '../activity/activity-log.service';
+import { ClientAddresses } from '../activity/client-addresses';
 import { liveNow } from './live';
 
 // Needs a migrated local database of its own, whose name starts with nimbuz_library_test.

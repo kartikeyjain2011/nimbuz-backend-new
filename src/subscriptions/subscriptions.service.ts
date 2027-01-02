@@ -9,6 +9,7 @@ import { type Letter } from '../outside/inbox.service';
 import { tail } from '../outside/service-checks';
 import { within } from '../outside/within';
 import { planMark } from '../users/marks';
+import { refuseBlocked } from '../users/blocked';
 import { AccountGone, UsersService } from '../users/users.service';
 import { WaitlistService } from '../waitlist/waitlist.service';
 import { MetricsService } from '../metrics/metrics.service';
@@ -124,6 +125,7 @@ export class SubscriptionsService {
   async checkout(userId: string, plan: PlanId, waitlist = false) {
     if (!isActivePlan(plan)) throw new BadRequestException('That plan is no longer available — choose Standard or Performance');
     const user = await this.users.ensure(userId);
+    refuseBlocked(user);
     const sub = await this.current(userId);
     const currentPlan = activePlan(sub);
     if (currentPlan && isActivePlan(currentPlan) && tier(plan) <= tier(currentPlan)) {

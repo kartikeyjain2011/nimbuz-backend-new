@@ -45,23 +45,27 @@ const TURNAROUND_MS = 90_000;
 /** Machines tried for one session before it's called off. */
 export const MAX_BOOTS = 2;
 
-export type EndReason =
-  | 'user'
-  | 'quota'
-  | 'max_length'
-  | 'trial_over'
-  | 'game_not_started'
-  | 'game_closed'
-  | 'store_closed'
-  | 'not_owned'
-  | 'not_verified'
-  | 'seat_broken'
-  | 'seat_silent'
-  | 'disconnected'
-  | 'rig_lost'
-  | 'boot_failed'
-  | 'never_connected'
-  | 'account_deleted';
+/** Why a session ended. The database takes no others (PlaySession_endReason): a new one needs a migration. */
+export const END_REASONS = [
+  'user',
+  'quota',
+  'max_length',
+  'trial_over',
+  'game_not_started',
+  'game_closed',
+  'store_closed',
+  'not_owned',
+  'not_verified',
+  'seat_broken',
+  'seat_silent',
+  'disconnected',
+  'rig_lost',
+  'boot_failed',
+  'never_connected',
+  'ended_by_team',
+  'account_deleted',
+] as const;
+export type EndReason = (typeof END_REASONS)[number];
 
 /** Our fault, not the player's: they may join again without losing their place. */
 export const KEEPS_PLACE: readonly EndReason[] = ['boot_failed', 'never_connected', 'rig_lost'];

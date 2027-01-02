@@ -11,6 +11,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ms, pgCode, retrying, type Tx } from '../prisma/sql';
 import { SubscriptionsService } from '../subscriptions/subscriptions.service';
 import { StoresService } from '../stores/stores.service';
+import { refuseBlocked } from '../users/blocked';
 import { TrialService } from '../subscriptions/trial.service';
 import { ActivityLog, type NewActivity } from '../activity/activity-log.service';
 import { AWAY_MS, failMessage, MAX_BOOTS, playTimes, type EndReason } from './play.rules';
@@ -90,7 +91,8 @@ export class SessionsService {
 
   /** Everything or nothing: the turn is used, the machine is theirs, the trial pass is claimed and the session exists. */
   private async takeTurn(tx: Tx, userId: string, queueId: string, opts: StartOptions, deviceId?: string) {
-    await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+    const [player] = await tx.$queryRaw<{ blockedAt: Date | null }[]>`SELECT "blockedAt" FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+    if (player) refuseBlocked(player);
     const [turn] = await tx.$queryRaw<{ gameSlug: string; regionId: string; plan: PlanId; kind: string; trialPassId: string | null; createdAt: Date; now: Date; name: string; publicIp: string | null; streamUrl: string | null; node: string | null; card: string | null }[]>`
       WITH turn AS (
         UPDATE "QueueEntry" SET "status" = 'started', "endReason" = 'started', "endedAt" = GREATEST(clock_timestamp(), "createdAt"), "updatedAt" = clock_timestamp()
@@ -395,6 +397,11 @@ export class SessionsService {
     await this.close(id, reason);
     const ended = await this.prisma.playSession.findUniqueOrThrow({ where: { id } });
     return { ...withMessage(ended), minutes: ended.playedUntil ? Math.max(1, Math.round((ended.playedUntil.getTime() - ended.runningAt!.getTime()) / 60_000)) : 0 };
+  }
+
+  /** Our own team ends it, from the console. False = it was over already. */
+  endByTeam(id: string) {
+    return this.close(id, 'ended_by_team');
   }
 
   /** End a session once: state, hours, machine, trial pass and the log, together. False = it was over already. */

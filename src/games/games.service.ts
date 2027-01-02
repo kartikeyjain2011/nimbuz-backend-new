@@ -220,7 +220,7 @@ export class GamesService {
     return this.prisma.game.findMany({ where: { slug: { in: items.map((g) => slugify(g.name)) } }, ...publicGame });
   }
 
-  /** Re-sync every catalog game (run daily via cron or POST /games/sync). */
+  /** Re-sync every catalog game (by the team, from its console). */
   async syncAll() {
     const games = await this.prisma.game.findMany({ select: { slug: true, title: true } });
     let ok = 0;

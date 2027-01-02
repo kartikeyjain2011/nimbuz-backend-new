@@ -189,7 +189,7 @@ export class TrafficService implements OnApplicationBootstrap, OnModuleDestroy {
       basis: {
         since: state?.firstHour ?? null, days: observed, players: windows[2], joins: sessions._sum.joins ?? 0, sessionsPlayed: sessions._sum.plays ?? 0, turnedAway: sessions._sum.refused ?? 0, gaveUpWaiting: sessions._sum.leftWaiting ?? 0,
         dailyPattern: ready(PATTERN_DAYS.daily), weeklyPattern: ready(PATTERN_DAYS.weekly),
-        note: windows[2] < 30 ? `Only ${windows[2]} player(s) in this period. The numbers are exact, but too few to plan by.` : since < PATTERN_DAYS.daily ? `Only ${since} day(s) of history. Peaks are exact; peak hours are a first impression.` : 'Enough for daily peaks' + (since < PATTERN_DAYS.weekly ? '; not yet for a weekly pattern.' : ' and a weekly pattern.'),
+        note: windows[2] < 30 ? `Only ${windows[2]} player${windows[2] === 1 ? "" : "s"} in this period. The numbers are exact, but too few to plan by.` : since < PATTERN_DAYS.daily ? `Only ${since} day(s) of history. Peaks are exact; peak hours are a first impression.` : 'Enough for daily peaks' + (since < PATTERN_DAYS.weekly ? '; not yet for a weekly pattern.' : ' and a weekly pattern.'),
       },
       now: { people: live.reduce((n, r) => n + r.waiting + r.called + r.starting + r.playing, 0), regions: live },
       peak: { online: peak('online'), playing: peak('playing'), waiting: peak('waiting'), machines: peak('machines') },
