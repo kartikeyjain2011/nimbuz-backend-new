@@ -216,12 +216,15 @@ test('an order does not wait for the end of a long look: the PC is woken, once',
     if (c.ran.at(-1) === 'State') await new Promise((ok) => (wake = ok));
     return r;
   };
-  // while the PC looks, the player ends the session; the order comes again with the next question
-  const pc = make(c, (b) => (b.launch ? { order: { do: 'close', id: 's' } } : ++asked < 3 ? { watch: 's' } : { order: { do: 'close', id: 's' } }));
+  // while the PC looks, the player presses "Try again". The backend hands that out a single time
+  const again = { order: { do: 'open', id: 's', path: 'A', launcher: 'epic', attempt: 2 }, watch: 's' };
+  const pc = make(c, (b) => (++asked === 3 && !b.launch ? again : { watch: 's' }));
   const from = Date.now();
   assert.equal(await pc.turn(), 0);
   assert.ok(Date.now() - from < 3500);
   assert.equal(c.woken, 1);
   await pc.turn();
-  assert.equal(c.ran.at(-1), 'Close');
+  assert.deepEqual([c.ran.at(-1), asked], ['Open', 3]); // carried out, without asking once more
+  const sent = JSON.parse(Buffer.from(/-Order '([^']+)'/.exec(c.calls.at(-1))[1], 'base64').toString());
+  assert.equal(sent.attempt, 2);
 });

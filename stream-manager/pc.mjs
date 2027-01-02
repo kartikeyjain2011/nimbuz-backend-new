@@ -51,6 +51,8 @@ export class Pc {
   #facts = null;
   #clean = null;
   #idle = false;
+  /** an order that came while the PC was looking by itself: carried out next */
+  #early = null;
   #nextCard = 0;
   #silentSince = null;
   #repairedAt = -Infinity;
@@ -121,8 +123,8 @@ export class Pc {
   }
 
   /**
-   * Waits for a look. An order that comes meanwhile (the player has ended the session, or wants the sign-in once more) doesn't wait for
-   * its end: the PC is woken, and the order is handed out again at the next question.
+   * Waits for a look. An order that comes meanwhile (the player has ended the session, wants the sign-in once more, or tries again)
+   * doesn't wait for its end: the PC is woken, and it is carried out next. Some orders are only handed out once, so it is kept.
    */
   async #attend(look) {
     let over = false;
@@ -131,6 +133,7 @@ export class Pc {
       await Promise.race([done, sleep(1000)]);
       if (over) return look;
       const said = await this.api('rigs/launch', { vm: this.name }).catch(() => null);
+      if (said?.order) this.#early = said;
       if (over) return look;
       if (said && (said.order || !said.watch)) {
         await this.#ps(WAKE).catch(() => {});
@@ -202,6 +205,7 @@ export class Pc {
     const before = (await this.kube.vmi(this.name))?.metadata.uid;
     this.state = 'resetting';
     this.#pod = null;
+    this.#early = null;
     this.storesReady = false;
     this.coldAt = null;
     this.cold = '';
@@ -233,7 +237,8 @@ export class Pc {
   async turn(signal) {
     await this.ready();
     await this.#locate();
-    const said = await this.api('rigs/launch', { vm: this.name, ...(this.#clean ? { clean: this.#clean } : this.#facts ? { launch: this.#facts } : {}) });
+    const said = this.#early ?? (await this.api('rigs/launch', { vm: this.name, ...(this.#clean ? { clean: this.#clean } : this.#facts ? { launch: this.#facts } : {}) }));
+    this.#early = null;
     const { order, watch } = said;
     this.#facts = this.#clean = null;
     this.#idle = !order && !watch;
