@@ -99,9 +99,12 @@ export class StreamTokenService {
     return this.fill(tpl, v);
   }
 
-  /** Shared signaling server (live: wss://signal.playnimbuz.com). */
+  /**
+   * A signaling server that passes messages on, for PCs without an address of their own. Live has none: every PC is reached through
+   * this API's own door. Empty = there is none. Never a name of ours that nobody looks after: the player's pass goes there.
+   */
   signalingUrl(v: StreamVars) {
-    const tpl = this.config.get<string>('STREAM_SIGNALING_URL') ?? 'wss://signal.playnimbuz.com';
+    const tpl = this.config.get<string>('STREAM_SIGNALING_URL') ?? '';
     return this.fill(tpl, v);
   }
 }

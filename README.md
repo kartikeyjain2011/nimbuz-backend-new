@@ -121,8 +121,8 @@ kubectl -n nimbus get secret nimbus-api-token -o jsonpath='{.data.ca\.crt}'     
 ### Streaming agent contract (runs inside the golden image)
 
 1. `GET /v1/sessions/:id` (running) returns `stream: { url, signalingUrl, token }`:
-   - `url` — direct agent `wss://ip-<dashed-public-ip>.stream.playnimbuz.com:8443/ws` (needs the VM's `nimbus.io/public-ip` annotation; `null` otherwise)
-   - `signalingUrl` — shared `wss://signal.playnimbuz.com`
+   - `url` — made from `STREAM_DIRECT_URL_TEMPLATE`. Live: this API's own door to the PC, `wss://<api>/v1/stream/<vm>`. With a public address per PC: `wss://ip-<dashed-public-ip>.stream.playnimbuz.com:8443/ws` (needs the VM's `nimbus.io/public-ip` annotation; `null` otherwise)
+   - `signalingUrl` — a server that passes messages on, from `STREAM_SIGNALING_URL`. Live has none, so it is empty. Only put a server there that is really ours: the player's pass goes to it
 2. The browser connects with `?token=<stream.token>`. Token = `base64url(json).base64url(HMAC-SHA256(STREAM_TOKEN_SECRET, part1))`, claims `{ sid, uid, vm, res, fps, exp }`, valid 120 s. `STREAM_TOKEN_SECRET` must be the vault's stream ticket secret — if the agent expects a different ticket format, adapt `src/infra/stream-token.service.ts`.
 3. Verify offline with the shared secret, or call `POST /v1/infra/stream/verify { token }`.
 4. Cap encode to `res` / `fps`, then negotiate WebRTC over the socket.
