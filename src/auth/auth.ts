@@ -1,4 +1,5 @@
 import { createClerkClient, verifyToken, type User } from '@clerk/backend';
+import { decodeJwt, verifyJwt } from '@clerk/backend/jwt';
 import {
   CanActivate,
   createParamDecorator,
@@ -17,6 +18,8 @@ import { within } from '../outside/within';
 export type AuthUser = { userId: string; sessionId?: string };
 
 const IS_PUBLIC = 'isPublic';
+/** What Clerk writes on a session token's head; older ones say nothing. Tokens of machines and other apps have other marks. */
+const SESSION_TOKEN = 'cl_B7d4PD111AAA';
 /** Skip Clerk auth (health checks, webhooks, public catalog). */
 export const Public = () => SetMetadata(IS_PUBLIC, true);
 
@@ -65,21 +68,22 @@ export class ClerkAuthGuard implements CanActivate {
     return (this.config.get<string>('CORS_ORIGINS') ?? 'http://localhost:3000').split(',').map((s) => s.trim()).filter(Boolean);
   }
 
+  private keys?: Map<string, JsonWebKey>;
+  /** Clerk's public keys by their id: what https://<frontend api>/.well-known/jwks.json says, in CLERK_JWKS. */
+  private known(kid: string) {
+    this.keys ??= new Map((JSON.parse(this.config.get<string>('CLERK_JWKS')?.trim() || '{"keys":[]}') as { keys: (JsonWebKey & { kid: string })[] }).keys.map((k) => [k.kid, k]));
+    return this.keys.get(kid);
+  }
+
   /**
-   * With CLERK_JWT_KEY (the instance's public keys, one after the other) no question to Clerk is needed, so whoever is signed
-   * in stays signed in while Clerk's API doesn't answer. Clerk has two: its own and the one of the service that takes over
-   * in an outage. Should it change them, the old way still works: it is asked for the new ones.
+   * With a key we have, no question to Clerk is needed: whoever is signed in stays signed in while Clerk's API doesn't
+   * answer. Clerk has two keys, its own and the one of the service that takes over in an outage. Should it get new ones, or
+   * for any other kind of token, Clerk's library does it all, which asks for the keys every five minutes.
    */
   private async read(token: string) {
-    const keys = this.config.get<string>('CLERK_JWT_KEY')?.match(/-----BEGIN PUBLIC KEY-----[^-]+-----END PUBLIC KEY-----/g) ?? [], authorizedParties = this.origins;
-    for (const jwtKey of keys) {
-      try {
-        return await verifyToken(token, { jwtKey, authorizedParties });
-      } catch (e) {
-        if ((e as { reason?: string }).reason !== 'token-invalid-signature') throw e;
-      }
-    }
-    return verifyToken(token, { secretKey: this.config.getOrThrow('CLERK_SECRET_KEY'), authorizedParties });
+    const { kid, cat } = decodeJwt(token).header as { kid: string; cat?: string };
+    const key = cat === undefined || cat === SESSION_TOKEN ? this.known(kid) : undefined, authorizedParties = this.origins;
+    return key ? verifyJwt(token, { key, authorizedParties }) : verifyToken(token, { secretKey: this.config.getOrThrow('CLERK_SECRET_KEY'), authorizedParties });
   }
 
   async canActivate(ctx: ExecutionContext) {
