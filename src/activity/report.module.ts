@@ -47,6 +47,12 @@ export class ReportController {
     return liveNow(this.prisma);
   }
 
+  /** For the website: may this account see the team's pages? Everybody else gets 403 from the guard, and there is no such page for them. */
+  @Get('team')
+  team() {
+    return { team: true };
+  }
+
   /** Who of us looked at players' data, at most one line an hour for each. */
   private seen(userId: string, reason: string) {
     return this.events.recordAtMost(60, { type: 'admin.viewed', userId, reason, data: { report: reason }, sessionId: null, rigName: userId });
