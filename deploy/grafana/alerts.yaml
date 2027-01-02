@@ -50,6 +50,21 @@ groups:
         annotations:
           summary: Unusually many failed Razorpay payments in the last 30 minutes
 
+      # Everything works without them: rate limits then count per copy, and the API handles its events itself
+      - alert: NimbusUpstashAway
+        expr: min(nimbus_link_up{service="upstash"}) < 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: A copy of the API has not reached Upstash for ten minutes — rate limits count per copy, nobody waits
+
+      - alert: NimbusConfluentAway
+        expr: min(nimbus_link_up{service="confluent"}) < 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: A copy of the API has not reached Confluent for ten minutes — it does the work itself, and Kafka gets it later
+
       - alert: NimbusServiceMessagesGivenUp
         expr: max by (service) (nimbus_service_messages_failed) > 0
         labels: { severity: critical }

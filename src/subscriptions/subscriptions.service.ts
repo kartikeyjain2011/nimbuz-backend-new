@@ -100,7 +100,8 @@ export class SubscriptionsService {
 
   /**
    * Founding spots left (first FOUNDING_LIMIT paid subscriptions across both plans) and current prices.
-   * Every page view asks for this, so it's cached in Redis for 30s and dropped whenever a purchase is activated.
+   * Every page view asks for this, so it's cached in Redis for 30s and dropped whenever a purchase is activated. Only to show:
+   * checkout() works it out again.
    */
   pricing() {
     return this.redis.cached(PRICING_CACHE_KEY, 30, () => this.computePricing());
@@ -133,7 +134,8 @@ export class SubscriptionsService {
     }
 
     const upgradeFrom = currentPlan && isActivePlan(currentPlan) && sub && isOrder(sub.razorpaySubscriptionId) ? currentPlan : null;
-    const { founding: f } = await this.pricing();
+    // what somebody pays is never read from the cache
+    const { founding: f } = await this.computePricing();
     const founding = upgradeFrom ? sub!.founding : f.active;
     const full = price(plan, founding);
     const amount = upgradeFrom ? Math.max(1, full.total - price(upgradeFrom, founding).total) : full.total;
@@ -262,7 +264,7 @@ export class SubscriptionsService {
       if (before && !isOrder(before.razorpaySubscriptionId)) await this.razorpay.cancel(before.razorpaySubscriptionId, false).catch((e) => this.log.error(`${before.razorpaySubscriptionId} still renews by itself: ${(e as Error).message}`));
       await this.mirror(userId, sub);
       this.metrics.payments.inc({ outcome: 'charged', plan });
-      await this.redis.del(PRICING_CACHE_KEY); // a founding spot may just have been used
+      this.redis.del(PRICING_CACHE_KEY); // a founding spot may just have been used
       this.log.log(`one-time ${notes.kind ?? 'purchase'} ${order.id}: ${plan} for ${userId} until ${sub.currentEnd?.toISOString()}`);
     }
     if (!sub || sub.razorpaySubscriptionId !== order.id) return { isNew, result: { ...sub, waitlist: null } };

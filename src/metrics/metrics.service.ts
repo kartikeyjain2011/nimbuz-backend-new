@@ -48,8 +48,18 @@ export class MetricsService {
   readonly sessionsEnded = new Counter({ name: 'nimbus_sessions_ended_total', help: 'Sessions by the reason they ended', labelNames: ['reason'], registers: [this.registry] });
   readonly rigStart = new Histogram({ name: 'nimbus_rig_start_seconds', help: 'Time for a machine to start', buckets: [5, 15, 30, 60, 90, 120, 180, 300], registers: [this.registry] });
   readonly activity = new Counter({ name: 'nimbus_activity_events_total', help: 'Queue and session events handed on', labelNames: ['result'], registers: [this.registry] });
-  readonly activityWaiting = new Gauge({ name: 'nimbus_activity_waiting', help: 'Events not yet handed on', registers: [this.registry] });
-  readonly activityOldest = new Gauge({ name: 'nimbus_activity_oldest_seconds', help: 'Age of the oldest event not yet handed on', registers: [this.registry] });
+  readonly activityWaiting = new Gauge({ name: 'nimbus_activity_waiting', help: 'Events whose consequences (playtime, monthly hours) are still to be worked out', registers: [this.registry] });
+  readonly activityOldest = new Gauge({ name: 'nimbus_activity_oldest_seconds', help: 'How long the oldest of them has been waiting', registers: [this.registry] });
+  readonly activityUnpublished = new Gauge({ name: 'nimbus_activity_unpublished', help: 'Events Kafka has not got yet. They are handled all the same', registers: [this.registry] });
+
+  // Upstash and Confluent, as this process sees them. Everything works without them, so they can be away without anybody noticing
+  readonly linkUp = new Gauge({ name: 'nimbus_link_up', help: '1 = connected and answering right now (upstash: our question every 15 s; confluent: our message every minute, and we are in the group that reads)', labelNames: ['service'], registers: [this.registry] });
+  readonly linkOkAt = new Gauge({ name: 'nimbus_link_ok_timestamp_seconds', help: 'When it last answered', labelNames: ['service'], registers: [this.registry] });
+  readonly linkSeconds = new Gauge({ name: 'nimbus_link_seconds', help: 'How long the last answer took', labelNames: ['service'], registers: [this.registry] });
+  readonly redisCommands = new Counter({ name: 'nimbus_redis_commands_total', help: 'Commands Upstash charges for', registers: [this.registry] });
+  readonly kafkaMessages = new Counter({ name: 'nimbus_kafka_messages_total', help: 'Messages by topic: sent, not_sent, received', labelNames: ['topic', 'result'], registers: [this.registry] });
+  readonly kafkaLag = new Gauge({ name: 'nimbus_kafka_lag', help: 'Messages on the topics this process reads that it has not read yet', labelNames: ['topic'], registers: [this.registry] });
+  readonly kafkaConnections = new Gauge({ name: 'nimbus_kafka_connections', help: 'Open connections to Kafka. Confluent charges by them', registers: [this.registry] });
 
   readonly events = new Counter({ name: 'nimbus_events_total', help: 'Everything in the activity log by type: sign-ups, logins, queue, sessions, payments, crashes, tampering', labelNames: ['type'], registers: [this.registry] });
   readonly tamper = new Counter({ name: 'nimbus_tamper_attempts_total', help: 'Signatures and stream passes that were not genuine, each one counted', labelNames: ['type', 'reason'], registers: [this.registry] });

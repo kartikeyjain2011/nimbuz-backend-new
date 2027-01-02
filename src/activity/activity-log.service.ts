@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { KafkaJS } from '@confluentinc/kafka-javascript';
-import { Global, Injectable, Logger, Module, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
+import { Global, Injectable, Logger, Module, OnApplicationBootstrap, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
-import { ensureTopic, kafkaClient, kafkaEnabled } from '../kafka/kafka.client';
+import { KafkaLink } from '../kafka/kafka-link.service';
+import { Lanes } from '../kafka/lanes';
 import { MetricsService } from '../metrics/metrics.service';
 import { attemptFrom, ClientAddresses, plainIp } from './client-addresses';
 import { PrismaService } from '../prisma/prisma.service';
@@ -91,53 +91,65 @@ export type ActivityHandler = { name: string; types: readonly ActivityType[]; ru
 
 type Row = Omit<ActivityMessage, 'at' | 'seq'> & { seq: bigint; at: Date; publishedAt: Date | null; handledAt: Date | null };
 
-const LEASE = 'activity';
-/** If the process that hands events on dies, another one takes over after this long. */
+/** Two jobs, each done by one process at a time: doing what follows from events, and handing them to Kafka. */
+const HANDLE = 'activity', PUBLISH = 'activity:kafka';
+/** If the process that does it dies, another one takes over after this long. */
 const LEASE_MS = 20_000;
-/** Kafka down, or its consumer behind: after this long our own handlers run without it. They skip what they already did. */
-const DO_IT_OURSELVES_MS = 60_000;
+/** An event that hasn't come back from Kafka after this long is handled without it. Its own way takes about half a second. */
+const DO_IT_OURSELVES_MS = 5_000;
+/** One attempt at handling an event may take this long; then somebody else may try. */
+const CLAIM_MS = 60_000;
 const BATCH = 100;
+/** Players whose events are handled side by side. */
+const LANES = 5;
 
 /**
  * The log of everything that happens in the queue and in sessions, and what follows from it.
  *
  *   add()     writes events in the caller's transaction: the change and its event exist together or not at all
- *   worker    one API process at a time hands them on in order: to the Kafka topic KAFKA_ACTIVITY_TOPIC (key = player, so
- *             one player's events stay in one partition, in order), or straight to the handlers when Kafka isn't set up
+ *   Kafka     one API process at a time hands them on in order to the topic KAFKA_PLAY_TOPIC (key = player, so one player's
+ *             events stay in one partition, in order). Whichever process reads them there handles them
+ *   ourselves straight from the table: everything while Kafka isn't set up, can't be reached or is slow, and what hasn't
+ *             come back from it within seconds. Whoever is first does it; the other one finds it done
  *   handlers  playtime, monthly hours, trial status on the website. Safe to run twice for the same event (`once`)
  *
- * The queue and the sessions never wait for any of this.
+ * The queue and the sessions never wait for any of this. What Kafka missed while it was away is handed to it later.
  */
 @Injectable()
 export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly log = new Logger(ActivityLog.name);
   private readonly me = randomUUID();
   private readonly handlers: ActivityHandler[] = [];
-  private producer?: KafkaJS.Producer;
-  private consumer?: KafkaJS.Consumer;
-  private connected = false;
+  private readonly lanes = new Lanes(LANES);
   private closing = false;
   private timer?: NodeJS.Timeout;
-  private reconnect?: NodeJS.Timeout;
   private run?: Promise<void>;
   private again = false;
-  /** Kafka refused the last batch: leave it alone until then. */
-  private publishAfter = 0;
-  private publishFailures = 0;
+  private sending?: Promise<void>;
+  private sendAgain = false;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly metrics: MetricsService,
-  ) {}
+    @Optional() private readonly link?: KafkaLink,
+  ) {
+    link?.read(this.topic, Number(config.get('KAFKA_ACTIVITY_PARTITIONS') ?? 6), (m) => this.arrived(m));
+    link?.onOpen(() => this.kick());
+  }
 
-  /** Connected to the topic right now. */
+  /** Connected right now: events go out and come back. */
   get onTopic() {
-    return this.connected;
+    return !!this.link?.up;
   }
 
   get kafka() {
-    return kafkaEnabled(this.config);
+    return !!this.link?.enabled;
+  }
+
+  /** For the console: how the way through Kafka is doing. */
+  get stream() {
+    return this.link?.state;
   }
   private get topic() {
     return this.config.get<string>('KAFKA_PLAY_TOPIC') ?? this.config.get<string>('KAFKA_ACTIVITY_TOPIC') ?? 'nimbus.play';
@@ -194,22 +206,22 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
     if (this.closing) return;
     if (this.run) this.again = true;
     else this.run = this.drain().finally(() => (this.run = undefined));
+    // on its own: a Kafka that lets us wait must not hold up what follows from the events
+    if (!this.link?.open(this.topic)) return;
+    if (this.sending) this.sendAgain = true;
+    else this.sending = this.handOver().finally(() => (this.sending = undefined));
   }
 
   onApplicationBootstrap() {
     this.timer = setInterval(() => this.kick(), Number(this.config.get('ACTIVITY_INTERVAL_MS') ?? 2_000));
-    if (this.kafka) void this.connect();
-    else this.log.log('Kafka is off (KAFKA_BROKERS is not set): events are handled straight from the database');
+    if (!this.kafka) this.log.log('Kafka is off (KAFKA_BROKERS is not set): events are handled straight from the database');
   }
 
   async onModuleDestroy() {
     this.closing = true;
     clearInterval(this.timer);
-    clearTimeout(this.reconnect);
-    await this.run?.catch(() => {});
-    await this.consumer?.disconnect().catch(() => {});
-    await this.producer?.disconnect().catch(() => {});
-    await this.prisma.workerLease.deleteMany({ where: { name: LEASE, holder: this.me } }).catch(() => {});
+    await Promise.all([this.run?.catch(() => {}), this.sending?.catch(() => {}), this.lanes.idle()]);
+    await this.prisma.workerLease.deleteMany({ where: { name: { in: [HANDLE, PUBLISH] }, holder: this.me } }).catch(() => {});
   }
 
   /* ---------- handing events on ---------- */
@@ -219,23 +231,33 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
       this.again = false;
       try {
         // the lease is renewed for every batch, so a long backlog can't outlive it
-        while ((await this.waiting()) && (await this.lead()) && (await this.publish()) === BATCH && !this.closing);
-        while ((await this.waiting()) && (await this.lead()) && (await this.handleDue()) === BATCH && !this.closing);
+        while ((await this.waiting(Prisma.sql`"handledAt" IS NULL`)) && (await this.lead(HANDLE)) && (await this.handleDue()) === BATCH && !this.closing);
       } catch (e) {
         this.log.error(`activity: ${(e as Error).message}`);
       }
     } while (this.again && !this.closing);
   }
 
-  private async waiting() {
-    return (await this.prisma.$queryRaw<unknown[]>`SELECT 1 FROM "PlayEvent" WHERE "publishedAt" IS NULL OR "handledAt" IS NULL LIMIT 1`).length > 0;
+  private async handOver() {
+    do {
+      this.sendAgain = false;
+      try {
+        while (this.link!.open(this.topic) && (await this.waiting(Prisma.sql`"publishedAt" IS NULL`)) && (await this.lead(PUBLISH)) && (await this.publish()) === BATCH && !this.closing);
+      } catch (e) {
+        this.log.error(`activity, to Kafka: ${(e as Error).message}`);
+      }
+    } while (this.sendAgain && !this.closing);
   }
 
-  /** Only one process hands events on, or one player's could overtake each other. Runs out by itself if we die. */
-  private async lead() {
+  private async waiting(what: Prisma.Sql) {
+    return (await this.prisma.$queryRaw<unknown[]>`SELECT 1 FROM "PlayEvent" WHERE ${what} LIMIT 1`).length > 0;
+  }
+
+  /** Only one process at a time does a job, or one player's events could overtake each other. Runs out by itself if we die. */
+  private async lead(job: string) {
     return (
       (await this.prisma.$executeRaw`
-        INSERT INTO "WorkerLease" ("name", "holder", "until") VALUES (${LEASE}, ${this.me}, clock_timestamp() + ${ms(LEASE_MS)})
+        INSERT INTO "WorkerLease" ("name", "holder", "until") VALUES (${job}, ${this.me}, clock_timestamp() + ${ms(LEASE_MS)})
         ON CONFLICT ("name") DO UPDATE SET "holder" = EXCLUDED."holder", "until" = EXCLUDED."until"
         WHERE "WorkerLease"."holder" = EXCLUDED."holder" OR "WorkerLease"."until" < clock_timestamp()`) === 1
     );
@@ -243,38 +265,34 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
 
   /** To Kafka, in the order things happened. Nothing is skipped: if a batch fails, it goes first next time. */
   private async publish() {
-    if (!this.connected || Date.now() < this.publishAfter) return 0;
     const rows = await this.prisma.$queryRaw<Row[]>`SELECT * FROM "PlayEvent" WHERE "publishedAt" IS NULL ORDER BY seq LIMIT ${BATCH}`;
     if (!rows.length) return 0;
     const seqs = rows.map((r) => r.seq);
     try {
-      await this.producer!.send({
-        topic: this.topic,
-        messages: rows.map((r) => {
+      await this.link!.send(
+        this.topic,
+        rows.map((r) => {
           const wire = playKafkaMessage(r);
           return { key: wire.key, value: wire.value, headers: { id: r.id, type: r.type }, timestamp: String(r.at.getTime()) };
         }),
-      });
+      );
     } catch (e) {
-      // some may have arrived: they are sent again, and the consumer skips what it has already done
-      const wait = Math.min(60_000, 2_000 * 2 ** this.publishFailures++);
-      this.publishAfter = Date.now() + wait;
+      // some may have arrived: they are sent again once Kafka answers, and whoever reads them skips what is done
       this.metrics.activity.inc({ result: 'publish_failed' }, rows.length);
-      this.log.warn(`Kafka refused ${rows.length} event(s), again in ${wait / 1000} s: ${(e as Error).message}`);
+      this.log.warn(`Kafka did not take ${rows.length} event(s), they stay here until it does: ${(e as Error).message}`);
       return 0;
     }
-    this.publishFailures = 0;
     await this.prisma.$executeRaw`UPDATE "PlayEvent" SET "publishedAt" = clock_timestamp() WHERE seq = ANY(${seqs}::bigint[])`;
     this.metrics.activity.inc({ result: 'published' }, rows.length);
     return rows.length;
   }
 
   /**
-   * Without Kafka: everything. With Kafka: only what its consumer hasn't done in time.
+   * Without Kafka, or while it can't be reached or is slow: everything. Otherwise only what hasn't come back from it in time.
    * A player's events wait behind an earlier one that has to be tried again; other players' go ahead.
    */
   private async handleDue() {
-    const late = this.kafka ? Prisma.sql`AND e."at" < clock_timestamp() - ${ms(DO_IT_OURSELVES_MS)}` : Prisma.empty;
+    const late = this.link?.quick ? Prisma.sql`AND e."at" < clock_timestamp() - ${ms(DO_IT_OURSELVES_MS)}` : Prisma.empty;
     const rows = await this.prisma.$queryRaw<Row[]>`
       SELECT e.* FROM "PlayEvent" e
       WHERE e."handledAt" IS NULL AND e."nextAttemptAt" <= clock_timestamp() ${late}
@@ -293,8 +311,14 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
         }
       }
     };
-    await Promise.all(Array.from({ length: 5 }, next));
+    await Promise.all(Array.from({ length: LANES }, next));
     return handled;
+  }
+
+  /** A message from the topic. One player's stay in order; a slow one holds up nobody else. */
+  private async arrived(m: { key?: string; value: string }) {
+    const notice = this.closing ? null : parse(m.value);
+    if (notice) await this.lanes.add(m.key ?? notice.id, () => this.deliver(notice.id, notice.type).catch((e: Error) => this.log.error(`${notice.type}: ${e.message}`)));
   }
 
   /**
@@ -315,7 +339,7 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
     // Do not overtake a committed, unhandled event for this player, even after a partition change or retry.
     // Fence completion by the claim timestamp. Effects that can't be repeated still use once() below.
     const [claim] = await this.prisma.$queryRaw<{ until: Date }[]>`
-      UPDATE "PlayEvent" e SET "nextAttemptAt" = clock_timestamp() + ${ms(DO_IT_OURSELVES_MS)}
+      UPDATE "PlayEvent" e SET "nextAttemptAt" = clock_timestamp() + ${ms(CLAIM_MS)}
       WHERE e."id" = ${e.id} AND e."handledAt" IS NULL AND e."nextAttemptAt" <= clock_timestamp()::timestamptz(3)
         AND NOT EXISTS (SELECT 1 FROM "PlayEvent" b WHERE b."userId" = e."userId" AND b.seq < e.seq AND b."handledAt" IS NULL)
       RETURNING e."nextAttemptAt" AS until`;
@@ -358,41 +382,12 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
     // Kafka was switched off: nobody is going to publish these any more
     if (!this.kafka) await this.prisma.$executeRaw`UPDATE "PlayEvent" SET "publishedAt" = clock_timestamp() WHERE "publishedAt" IS NULL AND "handledAt" IS NOT NULL`;
     await this.prisma.$executeRaw`DELETE FROM "HandledEvent" WHERE "at" < now() - interval '45 days'`;
-    const [p] = await this.prisma.$queryRaw<{ waiting: number; oldest: number }[]>`
-      SELECT count(*)::int AS waiting, COALESCE(extract(epoch FROM now() - min("at")), 0)::float8 AS oldest FROM "PlayEvent" WHERE "publishedAt" IS NULL OR "handledAt" IS NULL`;
+    const [p] = await this.prisma.$queryRaw<{ waiting: number; oldest: number; unpublished: number }[]>`
+      SELECT count(*) FILTER (WHERE "handledAt" IS NULL)::int AS waiting, COALESCE(extract(epoch FROM now() - min("at") FILTER (WHERE "handledAt" IS NULL)), 0)::float8 AS oldest,
+        count(*) FILTER (WHERE "publishedAt" IS NULL)::int AS unpublished FROM "PlayEvent" WHERE "publishedAt" IS NULL OR "handledAt" IS NULL`;
     this.metrics.activityWaiting.set(p.waiting);
     this.metrics.activityOldest.set(p.oldest);
-  }
-
-  /* ---------- Kafka ---------- */
-
-  /** Kafka may be down when we start, or fail later on: keep trying. Until then our own handlers do the work. */
-  private async connect() {
-    try {
-      const kafka = kafkaClient(this.config);
-      if (await ensureTopic(kafka, this.topic, Number(this.config.get('KAFKA_ACTIVITY_PARTITIONS') ?? 6), this.config)) this.log.log(`created Kafka topic ${this.topic}`);
-      // idempotent + acks from all replicas: Kafka itself neither drops, doubles nor reorders a batch. A send that hangs
-      // is given up before our lease runs out, or it could arrive after what the next process has sent.
-      this.producer = kafka.producer({ kafkaJS: { idempotent: true, acks: -1 }, 'message.timeout.ms': LEASE_MS / 2 });
-      await this.producer.connect();
-      this.consumer = kafka.consumer({ kafkaJS: { groupId: this.config.get<string>('KAFKA_ACTIVITY_GROUP_ID') ?? 'nimbus-play', fromBeginning: true } });
-      await this.consumer.connect();
-      await this.consumer.subscribe({ topics: [this.topic] });
-      await this.consumer.run({
-        eachMessage: async ({ message: m }) => {
-          const notice = parse(m.value?.toString());
-          if (notice) await this.deliver(notice.id, notice.type);
-        },
-      });
-      this.connected = true;
-      this.log.log(`Kafka: activity on topic ${this.topic}`);
-      this.kick();
-    } catch (e) {
-      this.log.error(`Kafka isn't reachable, trying again in 30 s: ${(e as Error).message}`);
-      await this.consumer?.disconnect().catch(() => {});
-      await this.producer?.disconnect().catch(() => {});
-      if (!this.closing) this.reconnect = setTimeout(() => void this.connect(), 30_000);
-    }
+    this.metrics.activityUnpublished.set(p.unpublished);
   }
 }
 

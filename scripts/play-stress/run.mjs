@@ -17,7 +17,7 @@ import pg from 'pg';
 
 const arg = (name, fallback) => { const i = process.argv.indexOf('--' + name); return i < 0 ? fallback : Number(process.argv[i + 1]); };
 const PLAYERS = arg('players', 90), SECONDS = arg('seconds', 80), RUN = Date.now();
-const GROUPS = { mail: `stress-mail-${RUN}`, play: `stress-play-${RUN}`, check: `stress-check-${RUN}` };
+const GROUPS = { play: `stress-play-${RUN}`, check: `stress-check-${RUN}` };
 const url = process.env.DATABASE_URL, direct = process.env.DIRECT_DATABASE_URL ?? url;
 for (const u of [url, direct]) if (!/test/.test(new URL(u ?? 'x://x/none').pathname)) throw new Error('DATABASE_URL must be a test database (its name has to contain "test"): this empties tables');
 
@@ -57,7 +57,7 @@ async function api(port) {
     // it was asked for, and never the consumer groups or Redis names of an API that is in use.
     FIXED_RIG: '', SESSION_ENV_PUSH: '', K8S_API_URL: '', K8S_TOKEN: '', KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? '', UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL ?? '',
     SERVICE_CHECKS: 'false', // no comparing with Razorpay and Clerk: here they are made up
-    KAFKA_GROUP_ID: GROUPS.mail, KAFKA_ACTIVITY_GROUP_ID: GROUPS.play, REDIS_KEY_PREFIX: `stress-${RUN}:`,
+    KAFKA_ACTIVITY_GROUP_ID: GROUPS.play, REDIS_KEY_PREFIX: `stress-${RUN}:`,
   };
   const p = spawn(process.execPath, ['--import', path(HERE, 'clerk-stub.mjs'), 'dist/main.js'], { cwd: ROOT, env, stdio: ['ignore', log, log] });
   alive.set(port, p);
@@ -251,7 +251,7 @@ if (process.env.KAFKA_BROKERS) {
   // a message is only the event's id and type, with the player as its key: everything else is looked up in the log
   const mine = new Map(log.map((e) => [e.id, e])), first = new Set(), where = new Map(), lastOf = new Map(); let copies = 0, disorder = 0, split = 0, badKey = 0, extra = 0, at = Date.now();
   await consumer.run({ eachMessage: async ({ partition, message }) => {
-    let m; try { m = JSON.parse(message.value.toString()); } catch { return; } // a marker from kafka-test.mjs
+    let m; try { m = JSON.parse(message.value.toString()); } catch { return; } // a marker from kafka-test.mjs or one of the API's own
     const e = mine.get(m?.id), key = message.key?.toString();
     if (!e) return;
     at = Date.now();

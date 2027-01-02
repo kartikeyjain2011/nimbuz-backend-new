@@ -1,67 +1,40 @@
-import type { KafkaJS } from '@confluentinc/kafka-javascript';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ensureTopic, kafkaClient, kafkaEnabled } from '../kafka/kafka.client';
+import { KafkaLink } from '../kafka/kafka-link.service';
 
 /**
- * Confluent Kafka relay for the mail outbox (optional — on when KAFKA_BROKERS is set).
- * The outbox publishes only the mail key; the consumer looks the row up and delivers it, so message bodies
- * (customer emails, receipts) never sit in Kafka. Works with Confluent Cloud (SASL_SSL + API key) or OCI Streaming.
+ * Kafka relay for the mail outbox (optional: on when KAFKA_BROKERS is set). Only the key of a mail travels, and it is made of
+ * ids (receipt:pay_…, waitlist-approved:…). Whoever reads it looks the mail up in Postgres and delivers it, so no address, name
+ * or text ever leaves our own database this way.
  */
 @Injectable()
 export class MailKafka {
-  private readonly log = new Logger(MailKafka.name);
-  private producer?: KafkaJS.Producer;
-  private consumer?: KafkaJS.Consumer;
-  running = false;
-
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() private readonly link?: KafkaLink,
+  ) {}
 
   get enabled() {
-    return kafkaEnabled(this.config);
+    return !!this.link?.enabled;
+  }
+
+  /** The way is open right now. */
+  get running() {
+    return !!this.link?.open(this.topic);
   }
 
   private get topic() {
     return this.config.get<string>('KAFKA_MAIL_TOPIC') ?? 'nimbus.mail';
   }
 
-  /** Throws when Kafka can't be reached; nothing is left half open then, so it can be called again. */
-  async start(handle: (key: string) => Promise<void>) {
-    try {
-      await this.join(handle);
-    } catch (e) {
-      await this.stop();
-      throw e;
-    }
-  }
-
-  private async join(handle: (key: string) => Promise<void>) {
-    const kafka = kafkaClient(this.config);
-    if (await ensureTopic(kafka, this.topic, 3, this.config)) this.log.log(`created Kafka topic ${this.topic}`);
-    // without an end given, a mail would hang for five minutes when Kafka is gone. After this it goes out directly
-    this.producer = kafka.producer({ kafkaJS: { idempotent: true, acks: -1 }, 'message.timeout.ms': 10_000 });
-    await this.producer.connect();
-    this.consumer = kafka.consumer({ kafkaJS: { groupId: this.config.get<string>('KAFKA_GROUP_ID') ?? 'nimbus-mail', fromBeginning: false } });
-    await this.consumer.connect();
-    await this.consumer.subscribe({ topics: [this.topic] });
-    await this.consumer.run({
-      eachMessage: async ({ message }) => {
-        const key = message.value?.toString();
-        if (key) await handle(key);
-      },
-    });
-    this.running = true;
-    this.log.log(`Kafka mail relay on topic ${this.topic}`);
+  /** Once, before the API has started. */
+  read(handle: (key: string) => Promise<void>) {
+    this.link?.read(this.topic, 3, (m) => handle(m.value));
   }
 
   async publish(key: string) {
-    if (!this.producer) throw new Error('Kafka producer not started');
-    await this.producer.send({ topic: this.topic, messages: [{ key, value: key }] });
-  }
-
-  async stop() {
-    this.running = false;
-    await this.consumer?.disconnect().catch(() => {});
-    await this.producer?.disconnect().catch(() => {});
+    // a key with anything else in it is not one of ours: that mail goes out without Kafka
+    if (!/^[\w:.-]+$/.test(key)) throw new Error('the key is not made of ids only');
+    await this.link!.send(this.topic, [{ key, value: key }]);
   }
 }

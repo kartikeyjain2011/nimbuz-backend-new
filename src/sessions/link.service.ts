@@ -128,7 +128,8 @@ export class LinkService {
     id: string,
     r: LinkReport,
   ): Promise<LinkShare | null | undefined> {
-    const key = this.redis.key(`nimbus:line:${network}`);
+    // the internet address itself stays with us
+    const key = this.redis.key(`nimbus:line:${this.redis.blind(network)}`);
     for (let i = 0; i < TRIES; i++) {
       const read = await this.redis.attempt((c) =>
         c.hgetall<{ mark: string; group: Group }>(key),

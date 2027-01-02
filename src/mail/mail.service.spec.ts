@@ -1,6 +1,7 @@
 import type { ConfigService } from '@nestjs/config';
 import { createServer, type AddressInfo, type Server } from 'node:net';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { MailKafka } from './mail.kafka';
 import { MailService } from './mail.service';
 import { SmtpTransport } from './mail.transport';
 
@@ -48,11 +49,11 @@ function setup(send: () => Promise<void>) {
   const config = { get: (k: string) => env[k], getOrThrow: (k: string) => env[k] } as unknown as ConfigService;
   const metric = { inc: vi.fn(), set: vi.fn(), startTimer: () => () => 0 };
   const metrics = { mailQueued: metric, mailSent: metric, mailFailed: metric, mailSendSeconds: metric, mailOutboxPending: metric, mailOutboxDead: metric };
-  const kafka = { enabled: false, running: false, start: vi.fn(), stop: vi.fn(), publish: vi.fn() };
+  const kafka = { enabled: false, running: false, read: vi.fn(), publish: vi.fn(async (_key: string) => {}) };
   const svc = new MailService(config, prisma as never, kafka as never, metrics as never, null as never, null as never);
   const transport = { name: 'smtp', send: vi.fn(send) };
   (svc as unknown as { transport: typeof transport }).transport = transport;
-  return { svc, rows, transport };
+  return { svc, rows, transport, kafka };
 }
 
 const mail = { to: 'a@b.c', subject: 'Receipt', html: '<p>x</p>', text: 'x' };
@@ -125,6 +126,50 @@ describe('MailService outbox', () => {
     await svc.sendOnce('receipt:pay_6', mail);
     await svc.drain();
     expect([rows.get('receipt:pay_6')?.status, transport.send.mock.calls.length]).toEqual(['sent', 1]);
+  });
+});
+
+describe('the way through Kafka', () => {
+  it('carries the key only, and whoever reads it sends the mail, once', async () => {
+    const { svc, rows, transport, kafka } = setup(async () => {});
+    kafka.running = true;
+    await svc.sendOnce('receipt:pay_7', mail);
+    await svc.drain();
+    expect(kafka.publish.mock.calls).toEqual([['receipt:pay_7']]);
+    expect([rows.get('receipt:pay_7')?.status, transport.send.mock.calls.length]).toEqual(['queued', 0]);
+    await Promise.all([svc.deliver('receipt:pay_7'), svc.deliver('receipt:pay_7'), svc.deliver('receipt:pay_7')]);
+    expect([rows.get('receipt:pay_7')?.status, transport.send.mock.calls.length]).toEqual(['sent', 1]);
+  });
+
+  it('a mail that Kafka took and never brought back goes out without it half a minute later', async () => {
+    const { svc, rows, transport, kafka } = setup(async () => {});
+    kafka.running = true;
+    await svc.sendOnce('receipt:pay_8', mail);
+    await svc.drain();
+    const row = rows.get('receipt:pay_8')!;
+    expect(row.nextAttemptAt.getTime() - Date.now()).toBeLessThanOrEqual(30_000);
+    row.nextAttemptAt = new Date(0); // half a minute later
+    await svc.drain();
+    expect([row.status, transport.send.mock.calls.length, kafka.publish.mock.calls.length]).toEqual(['sent', 1, 1]);
+  });
+
+  it('a Kafka that does not take it, or is not there, holds no mail up', async () => {
+    const { svc, rows, transport, kafka } = setup(async () => {});
+    kafka.running = true;
+    kafka.publish.mockRejectedValue(new Error('Local: Message timed out'));
+    await svc.sendOnce('receipt:pay_9', mail);
+    await svc.drain();
+    kafka.running = false;
+    await svc.sendOnce('receipt:pay_10', mail);
+    await svc.drain();
+    expect([rows.get('receipt:pay_9')?.status, rows.get('receipt:pay_10')?.status, transport.send.mock.calls.length, kafka.publish.mock.calls.length]).toEqual(['sent', 'sent', 2, 1]);
+  });
+
+  it('nothing but ids ever goes there', async () => {
+    const send = vi.fn(async () => {}), relay = new MailKafka({ get: () => undefined } as never, { send } as never);
+    for (const key of ['receipt:pay_TJkLmN1234', 'waitlist-approved:0b8f6f2e-1c1d-4b5e-9a53-7f2b1c0d9e8f', 'halted:sub-1:1798899807000', 'failed:user_2abcDEF:2027-01-02T14']) await relay.publish(key);
+    for (const key of ['welcome:asha@example.com', 'receipt:Asha K', 'x:"text"', '']) await expect(relay.publish(key)).rejects.toThrow('ids only');
+    expect(send).toHaveBeenCalledTimes(4);
   });
 });
 

@@ -5,7 +5,9 @@ import { mailNumbers } from '../oci/mail-numbers';
 import { ServiceChecks, type Difference, type Found } from '../outside/service-checks';
 import { within } from '../outside/within';
 import { PrismaService } from '../prisma/prisma.service';
+import type { MailStatus } from '@prisma/client';
 import type { Tx } from '../prisma/sql';
+import { Lanes } from '../kafka/lanes';
 import { MailKafka } from './mail.kafka';
 import { InvoiceService } from '../invoices/invoice.service';
 import { OciApiTransport, SmtpTransport, type MailTransport } from './mail.transport';
@@ -46,7 +48,8 @@ const BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 3600_000, 
 const SEND_MS = 45_000;
 /** … long before another process may take the mail over: two never send the same one at the same time. */
 const LEASE_MS = 2 * 60_000;
-const KAFKA_REDELIVER_MS = 10 * 60_000; // queued but never sent (consumer down) → re-publish
+/** Handed to Kafka, but nobody has sent it after this long: then it goes out without Kafka. */
+const KAFKA_BACK_MS = 30_000;
 /** Mails on their way at the same time, per process. */
 const LANES = 3;
 /** Can we still sign in at the mail server? */
@@ -59,7 +62,7 @@ const CHECK_MS = 5 * 60_000;
  *   drain()    sends what is due, in every API process, and tries again with growing pauses. Each delivery first takes the
  *              row for itself, so Kafka redeliveries, concurrent workers and several processes never send a mail twice. Only a
  *              process that dies between the server's "accepted" and our note of it can; then both carry the same Message-ID
- * With KAFKA_BROKERS the key travels through Kafka first (mail.kafka.ts).
+ * With KAFKA_BROKERS the key travels through Kafka first (mail.kafka.ts), as long as Kafka is there. Without it nothing waits.
  * Transports: MAIL_TRANSPORT=smtp (OCI SMTP credential) | oci-api (OCI HTTPS API + OKE workload identity) | log.
  */
 @Injectable()
@@ -69,7 +72,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
   private readonly from: string;
   private readonly stop = new AbortController();
   private worker?: NodeJS.Timeout;
-  private relay?: NodeJS.Timeout;
+  private readonly lanes = new Lanes(LANES);
   private run?: Promise<void>;
   private again = false;
   private closing = false;
@@ -98,26 +101,18 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     this.log.log(`Mail transport: ${this.transport?.name ?? 'log only (set MAIL_TRANSPORT / SMTP_HOST)'}${this.kafka.enabled ? ' · via Kafka' : ''}`);
-    if (this.kafka.enabled) void this.joinKafka(); // the API doesn't wait for Kafka: until it answers, mails go out directly
+    // a mail server that lets us wait holds up other mails at most, nothing else that comes through Kafka
+    this.kafka.read((key) => this.lanes.add(key, () => this.deliver(key).catch((e: Error) => this.log.error(`mail ${key}: ${e.message}`))));
     this.worker = setInterval(() => void this.drain(), Number(this.config.get('MAIL_WORKER_INTERVAL_MS') ?? 15_000));
     if (this.transport) this.checks.every('mail', CHECK_MS, () => this.compare());
-  }
-
-  private async joinKafka() {
-    await this.kafka.start((key) => this.deliver(key)).catch((e) => {
-      this.log.error(`Kafka isn't reachable, mails go out directly; trying again in 30 s: ${(e as Error).message}`);
-      if (!this.closing) this.relay = setTimeout(() => void this.joinKafka(), 30_000);
-    });
   }
 
   async onModuleDestroy() {
     this.closing = true;
     clearInterval(this.worker);
-    clearTimeout(this.relay);
-    await this.kafka.stop();
     // what is under way may finish, but not hold the server up
     const enough = setTimeout(() => this.stop.abort(), 8_000);
-    await this.run?.catch(() => {});
+    await Promise.all([this.run?.catch(() => {}), this.lanes.idle()]);
     clearTimeout(enough);
   }
 
@@ -142,11 +137,11 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
     return !!(await this.prisma.mailLog.findUnique({ where: { key }, select: { key: true } }));
   }
 
-  /** Hand a mail that is due to Kafka, or deliver it now. */
-  private async dispatch(key: string) {
-    if (this.kafka.running) {
+  /** Hand a mail that is due to Kafka, or deliver it now. One that Kafka had before and nobody sent goes out directly. */
+  private async dispatch({ key, status }: { key: string; status: MailStatus }) {
+    if (this.kafka.running && status === 'pending') {
       // mark it queued *before* publishing: the consumer can receive the message within milliseconds
-      const marked = await this.prisma.mailLog.updateMany({ where: { key, status: { in: ['pending', 'queued'] }, nextAttemptAt: { lte: new Date() } }, data: { status: 'queued', nextAttemptAt: new Date(Date.now() + KAFKA_REDELIVER_MS) } });
+      const marked = await this.prisma.mailLog.updateMany({ where: { key, status: 'pending', nextAttemptAt: { lte: new Date() } }, data: { status: 'queued', nextAttemptAt: new Date(Date.now() + KAFKA_BACK_MS) } });
       if (!marked.count) return; // already sent / being sent
       try {
         await this.kafka.publish(key);
@@ -257,7 +252,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
       try {
         for (let due = await this.due(); due.length && !this.closing; due = await this.due()) {
           const lane = async () => {
-            for (let m = due.shift(); m && !this.closing; m = due.shift()) await this.dispatch(m.key);
+            for (let m = due.shift(); m && !this.closing; m = due.shift()) await this.dispatch(m);
           };
           await Promise.all(Array.from({ length: LANES }, lane));
         }
@@ -271,7 +266,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
   }
 
   private due() {
-    return this.prisma.mailLog.findMany({ where: { status: { in: ['pending', 'queued'] }, nextAttemptAt: { lte: new Date() } }, orderBy: { nextAttemptAt: 'asc' }, take: 25, select: { key: true } });
+    return this.prisma.mailLog.findMany({ where: { status: { in: ['pending', 'queued'] }, nextAttemptAt: { lte: new Date() } }, orderBy: { nextAttemptAt: 'asc' }, take: 25, select: { key: true, status: true } });
   }
 
   /**

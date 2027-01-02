@@ -29,6 +29,8 @@ npm run start:dev                   # http://localhost:4000  ·  docs at /docs
 | `RAZORPAY_WEBHOOK_SECRET` | Razorpay → Webhooks → `https://<api>/v1/webhooks/razorpay`, events as in `RZ_EVENTS` (`src/subscriptions/razorpay.service.ts`) |
 | `RAWG_API_KEY` | rawg.io/apidocs |
 | `KINGUIN_API_KEY` | Kinguin Integration → API key (optional; falls back to search links) |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `REDIS_KEY_PREFIX` | Optional. Upstash → your database → REST API. Rate limits over all copies of the API and answers cached for seconds; nothing waits for it (`src/redis`) |
+| `KAFKA_BROKERS`, `KAFKA_SASL_*`, `KAFKA_PLAY_TOPIC`, `KAFKA_MAIL_TOPIC`, `KAFKA_ACTIVITY_GROUP_ID` | Optional. Confluent Cloud. Hands on events and mail keys (ids only); while it is away the API does the work itself (`src/kafka`) |
 | `ADMIN_USER_IDS` | Clerk user ids of our own team. They play as Performance, and only they get answers in the team's console |
 | `CONSOLE_ORIGIN` | Where the team's console is, e.g. `https://admin.example.com`. Everything under `/v1/infra/report`, `/v1/infra/control` and `/v1/infra/traffic` only takes sign-ins made there |
 | `CONSOLE_ACCESS_URL`, `CONSOLE_ACCESS_AUD` | The Cloudflare Access application in front of the console: `https://<team>.cloudflareaccess.com` and its audience tag. The console passes Access's signature on as `X-Console-Pass`. In production nobody gets in without these three |

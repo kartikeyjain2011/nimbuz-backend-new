@@ -11,7 +11,9 @@ import { InvoiceModule } from './invoices/invoice.service';
 import { MailModule } from './mail/mail.service';
 import { MetricsModule } from './metrics/metrics.service';
 import { OutsideModule } from './outside/outside.module';
-import { RedisModule, RedisService, UpstashThrottlerStorage } from './redis/redis.service';
+import { KafkaModule } from './kafka/kafka-link.service';
+import { SharedRateLimit } from './redis/rate-limit';
+import { RedisModule, RedisService } from './redis/redis.service';
 import { TurnstileModule } from './common/turnstile.service';
 import { PrismaModule, PrismaService } from './prisma/prisma.service';
 import { ActivityModule } from './activity/activity-log.service';
@@ -39,17 +41,18 @@ class HealthController {
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     RedisModule,
-    // 120 requests / minute per player and route by default; counters live in Upstash so every API instance shares them
+    // 120 requests a minute per player and route by default. Who comes near a limit is counted together by all copies of the API
     ThrottlerModule.forRootAsync({
       inject: [RedisService],
       useFactory: (redis: RedisService) => ({
         throttlers: [{ ttl: 60_000, limit: Number(process.env.RATE_LIMIT_PER_MINUTE ?? 120) }],
-        ...(redis.enabled && { storage: new UpstashThrottlerStorage(redis) }),
+        ...(redis.enabled && { storage: new SharedRateLimit(redis) }),
       }),
     }),
     PrismaModule,
     MetricsModule,
     OutsideModule,
+    KafkaModule,
     ActivityModule,
     InvoiceModule,
     MailModule,

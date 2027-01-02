@@ -21,7 +21,7 @@ function redis() {
     },
   };
   let down = false;
-  const service = { enabled: true, key: (k: string) => k, attempt: async (work: (c: typeof client) => Promise<unknown>) => (down ? null : { value: await work(client) }) } as unknown as RedisService;
+  const service = { enabled: true, key: (k: string) => k, blind: (k: string) => k, attempt: async (work: (c: typeof client) => Promise<unknown>) => (down ? null : { value: await work(client) }) } as unknown as RedisService;
   return { service, kept, clashes: () => clashes, fail: () => (down = true) };
 }
 

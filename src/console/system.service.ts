@@ -149,9 +149,14 @@ export class SystemService {
     const sent = n.of('prometheus_remote_storage_queue_highest_sent_timestamp_seconds').filter((s) => /grafana\.net/.test(s.metric.url ?? '')).map((s) => Number(s.value[1]) * 1000);
     const sentAt = sent.length ? Math.max(...sent) : null;
     add('others', 'grafana', 'Grafana', 'Charts, logs and alarms', sentAt === null ? 'unknown' : Date.now() - sentAt < 5 * MIN ? 'ok' : 'down', sentAt === null ? 'No number about what we send there' : Date.now() - sentAt < 5 * MIN ? 'Gets our numbers all the time' : 'Has got nothing for more than five minutes', { at: iso(sentAt) });
-    add('others', 'upstash', 'Upstash', 'Rate limits and short-lived answers, shared by all copies of the API', !this.redis.enabled ? 'off' : redis ? 'ok' : 'down', !this.redis.enabled ? 'Not connected on live: each copy of the API counts for itself' : redis ? 'Connected, answers' : "Doesn't answer. The API goes on without it", { at: redis ? iso(Date.now()) : null });
+    const cache = this.redis.state, stream = this.events.stream;
+    add('others', 'upstash', 'Upstash', 'Rate limits and short-lived answers, shared by all copies of the API', !this.redis.enabled ? 'off' : redis ? 'ok' : 'down', !this.redis.enabled ? 'Not connected on live: each copy of the API counts for itself' : redis ? 'Connected, answers' : `Doesn't answer${cache?.problem ? ` (${cache.problem})` : ''}. The API goes on without it`, {
+      at: redis ? iso(Date.now()) : iso(cache?.okAt), facts: [['Answers in', typeof cache?.ms === 'number' && `${cache.ms} ms`]],
+    });
     const kafka = kafkaEnabled(this.config);
-    add('others', 'confluent', 'Confluent', 'Hands on what happens in sessions, in order', !kafka ? 'off' : this.events.onTopic ? 'ok' : 'down', !kafka ? 'Not connected on live: the API does this work itself' : this.events.onTopic ? 'Connected' : "Can't be reached. The API does its work itself", { at: kafka && this.events.onTopic ? iso(Date.now()) : null });
+    add('others', 'confluent', 'Confluent', 'Hands on what happens in sessions, in order', !kafka ? 'off' : this.events.onTopic ? 'ok' : 'down', !kafka ? 'Not connected on live: the API does this work itself' : this.events.onTopic ? 'Connected: messages go there and come back' : `Can't be reached${stream?.problem ? ` (${stream.problem})` : ''}. The API does its work itself`, {
+      at: kafka ? iso(stream?.okAt) : null, facts: [['Takes a message in', typeof stream?.ms === 'number' && `${stream.ms} ms`], ['Not read yet', this.events.onTopic && stream?.lag]],
+    });
     add('others', 'neon', 'Neon', 'The database of our test system', 'off', "Only for localhost, on purpose: customers' data stays in our own cluster");
 
     const read = n.most('nimbus_facts_read_timestamp_seconds');
