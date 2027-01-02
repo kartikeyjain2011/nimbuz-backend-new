@@ -278,15 +278,18 @@ if (process.env.KAFKA_BROKERS) {
 // 5. the traffic numbers, from the log alone: go through it event by event and keep count of who is where
 const lastRun = Date.now(); while (Date.now() - lastRun < 5000 && (await q('select "ranAt" from "TrafficState"'))[0]?.ranAt < new Date(lastRun)) await sleep(200);
 {
-  const on = new Set(), inLine = new Set(), playing = new Set(), on_machine = new Set(); let top = { online: 0, waiting: 0, playing: 0, machines: 0 };
+  // whoever switches to another game has the new place a few milliseconds before the old one ends: gone only when all their stays are over
+  const people = () => { const n = new Map(); return { add: (w) => n.set(w, (n.get(w) ?? 0) + 1), delete: (w) => (n.get(w) > 1 ? n.set(w, n.get(w) - 1) : n.delete(w)), get size() { return n.size; } }; };
+  const on = people(), inLine = people(), playing = people(), on_machine = people(); let switches = 0, top = { online: 0, waiting: 0, playing: 0, machines: 0 };
   const rowsQ = await q('select "userId" u, id, "createdAt" a, "readyAt" r, "endedAt" e from "QueueEntry"'), rowsS = await q('select "userId" u, id, "startedAt" a, "runningAt" p, "playedUntil" pu, "endedAt" e from "PlaySession"');
   const steps = []; const stay = (set, who, f, t) => { if (f && t && +f < +t) steps.push([+t, 0, set, who], [+f, 1, set, who]); };
   for (const x of rowsQ) { stay(inLine, x.u, x.a, x.r ?? x.e); stay(on_machine, x.id, x.r, x.e); stay(on, 'q' + x.u, x.a, x.e); }
   for (const x of rowsS) { stay(on_machine, 's' + x.id, x.a, x.e); stay(playing, x.u, x.p, x.pu ?? x.e); stay(on, 's' + x.u, x.a, x.e); }
+  for (const x of rowsQ) switches += rowsQ.some((y) => y !== x && y.u === x.u && +y.a < +(x.r ?? x.e) && +y.a > +x.a);
   steps.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
   for (const [, inn, set, who] of steps) { set[inn ? 'add' : 'delete'](who); if (inn) top = { online: Math.max(top.online, on.size), waiting: Math.max(top.waiting, inLine.size), playing: Math.max(top.playing, playing.size), machines: Math.max(top.machines, on_machine.size) }; }
   const [d] = await q(`select max("peakOnline") online, max("peakWaiting") waiting, max("peakPlaying") playing, max("peakMachines") machines, sum("joins")::int joins, sum("starts")::int starts from "TrafficPeriod" where unit='hour' and dimension='all'`);
-  ok('the traffic history has the same peaks and counts', ['online', 'waiting', 'playing', 'machines'].every((k) => d[k] === top[k]) && d.joins === rowsQ.length && d.starts === rowsS.length, `online ${d.online}, waiting ${d.waiting}, playing ${d.playing}, machines ${d.machines}, ${d.joins} joins; expected ${JSON.stringify(top)}`);
+  ok('the traffic history has the same peaks and counts', ['online', 'waiting', 'playing', 'machines'].every((k) => d[k] === top[k]) && d.joins === rowsQ.length && d.starts === rowsS.length, `online ${d.online}, waiting ${d.waiting}, playing ${d.playing}, machines ${d.machines}, ${d.joins} joins; expected ${JSON.stringify(top)}; ${switches} had two places for a moment`);
 }
 ok('no server errors', broken.length === 0, broken.slice(0, 3).join(' | '));
 console.log(`\n${done.joined} joins, ${done.reloads} reloads, ${done.played} sessions played, ${done.left} left, ${done.vanished} vanished in line, ${done.ignored} didn't take their turn, ${done.crashed} closed the tab while playing, ${done.noPicture} never got a picture`);
