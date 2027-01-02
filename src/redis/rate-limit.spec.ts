@@ -11,6 +11,7 @@ function redis() {
     return p;
   };
   const service = {
+    get there() { return mode !== 'off'; },
     key: (k: string) => `live:${k}`,
     blind: (k: string) => Buffer.from(k).toString('base64url').slice(-22),
     attempt: async (work: (c: { pipeline: typeof pipeline }) => Promise<unknown>, n = 1) => {
@@ -88,6 +89,16 @@ describe('rate limits over several copies of the API', () => {
     for (let i = 0; i < 80; i++) await hit(s), await vi.advanceTimersByTimeAsync(0);
     r.be('ok');
     expect(await allowed([s], () => 0)).toBe(40);
+  });
+
+  it('what was counted while Redis was away is told when it is back', async () => {
+    const r = redis(), copies = [new SharedRateLimit(r.service), new SharedRateLimit(r.service)];
+    r.be('off');
+    for (let i = 0; i < 100; i++) expect((await hit(copies[i % 2])).isBlocked).toBe(false);
+    r.be('ok');
+    const more = await allowed(copies, (i) => i % 2);
+    expect(100 + more).toBeGreaterThanOrEqual(120);
+    expect(100 + more).toBeLessThanOrEqual(136);
   });
 
   it('keeps nothing once the minute is over', async () => {

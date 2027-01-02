@@ -60,6 +60,11 @@ export class RedisService implements OnApplicationBootstrap, OnModuleDestroy {
     return this.client !== null;
   }
 
+  /** It answers, and fast enough to be of use. */
+  get there() {
+    return this.up;
+  }
+
   /** For the console: is it there, since when, how fast, and what is wrong. */
   get state() {
     return { enabled: this.enabled, up: this.up, okAt: this.okAt, ms: this.ms, problem: this.up ? null : this.problem };
@@ -132,13 +137,18 @@ export class RedisService implements OnApplicationBootstrap, OnModuleDestroy {
 
   /** Is it there, and fast enough to be of use? */
   private async look() {
-    const began = performance.now();
-    try {
+    const ask = async () => {
+      const began = performance.now();
       if (this.refused) {
         this.metrics?.redisCommands.inc();
         await this.client!.get(this.key('nimbus:there'));
       } else await this.client!.ping();
-      const ms = Math.round(performance.now() - began);
+      return Math.round(performance.now() - began);
+    };
+    try {
+      let ms = await ask();
+      // the first question on a new line also pays for opening it: the second one says how fast Redis is
+      if (ms > SLOW_MS) ms = await ask();
       this.ms = ms;
       if (ms > SLOW_MS) throw new Error(`it took ${ms} ms to answer`);
       if (!this.up) this.log.log(`connected, answers in ${ms} ms${this.failures ? ` (was away for ${this.failures} of our questions)` : ''}`);

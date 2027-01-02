@@ -6,7 +6,7 @@ import { RedisService } from './redis.service';
 
 /** As much of Upstash's REST API as we use, with a line that can be bad. */
 const store = new Map<string, unknown>(), seen: string[][] = [];
-let mode: 'ok' | 'slow' | 'refuses' | 'gone' = 'ok', server: Server, url: string;
+let mode: 'ok' | 'slow' | 'refuses' | 'gone' | 'slow once' = 'ok', server: Server, url: string;
 
 function run([name, ...args]: string[]): { result?: unknown; error?: string } {
   const c = String(name).toUpperCase();
@@ -34,6 +34,7 @@ beforeAll(async () => {
         res.writeHead(r.error ? 400 : 200).end(JSON.stringify(b64(r)));
       };
       if (mode === 'slow') setTimeout(answer, 3_000).unref();
+      else if (mode === 'slow once') (mode = 'ok'), setTimeout(answer, 320).unref(); // as when the line is being opened
       else answer();
     });
   });
@@ -95,6 +96,13 @@ describe('Redis, which nothing may depend on', () => {
     await until(() => r.state.up);
     expect(await r.attempt((c) => c.set('x', 1))).toEqual({ value: 'OK' });
   }, 15_000);
+
+  it('a first answer that is slow because the line is being opened does not count as away', async () => {
+    mode = 'slow once';
+    const r = await start();
+    expect(r.state).toMatchObject({ up: true, problem: null });
+    expect(r.state.ms).toBeLessThan(100);
+  });
 
   it('a wrong key: said once, never in the way', async () => {
     const r = await start({ UPSTASH_REDIS_REST_TOKEN: 'wrong' });

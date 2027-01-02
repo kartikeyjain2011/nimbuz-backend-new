@@ -29,7 +29,7 @@ type Count = {
 export class SharedRateLimit implements ThrottlerStorage {
   private readonly counts = new Map<string, Count>();
 
-  constructor(private readonly redis: Pick<RedisService, 'attempt' | 'key' | 'blind'>) {
+  constructor(private readonly redis: Pick<RedisService, 'attempt' | 'key' | 'blind' | 'there'>) {
     setInterval(() => this.forget(), 60_000).unref();
   }
 
@@ -48,7 +48,7 @@ export class SharedRateLimit implements ThrottlerStorage {
   }
 
   private compare(name: string, c: Count) {
-    if (c.comparing) return;
+    if (c.comparing || !this.redis.there) return; // what Redis hasn't been told it hears when it is back
     const key = this.redis.key(`nimbus:rl:${this.redis.blind(name)}:${c.ends}`), add = c.mine - c.told;
     c.comparing = true;
     // told, even if the answer gets lost: better a few too little than somebody blocked too early
