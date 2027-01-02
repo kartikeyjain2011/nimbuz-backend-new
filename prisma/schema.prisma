@@ -763,6 +763,7 @@ model PlaySession {
   addresses    ClientAddress[]
   quality      SessionQuality?
   launch       GameLaunch?
+  refused      RefusedProgram[]
 
   @@unique([userId], map: "PlaySession_one_live_per_player", where: raw("(status = ANY (ARRAY['starting'::\"SessionStatus\", 'running'::\"SessionStatus\"]))"))
   @@unique([vmName], map: "PlaySession_one_live_per_machine", where: raw("(status = ANY (ARRAY['starting'::\"SessionStatus\", 'running'::\"SessionStatus\"]))"))
@@ -906,6 +907,26 @@ model WorkerLease {
   name   String   @id
   holder String
   until  DateTime @db.Timestamptz(3)
+}
+
+/// What a player tried on a PC and Windows refused: one row per program and session. Its line in PlayEvent can't be changed, so how
+/// often it was tried by now stands here (src/infra/attempts.ts)
+model RefusedProgram {
+  sessionId String
+  session   PlaySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  /// the file's name
+  program   String
+  /// system | programs | game | library | user | appdata | temp | app | other; many = all further ones together
+  place     String
+  /// shown as tampering, or as an ordinary event
+  tamper    Boolean
+  times     Int         @default(1)
+  /// the program that tried to start it
+  startedBy String?
+  firstAt   DateTime    @default(now()) @db.Timestamptz(3)
+  lastAt    DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@id([sessionId, program, place])
 }
 
 /// From where somebody played (session: the page, stream: the picture) or tried something (tamper). Only for admins; removed

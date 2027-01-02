@@ -48,6 +48,13 @@ export type LaunchFacts = {
   cleaned?: boolean;
   /** how often the store's sign-in was loaded again. Missing = this PC's helper can't do that yet */
   reloads?: number;
+  /** what Windows refused to start for the player, all of this session: { list: [{ program, place, times, by, signed }], more }. Not checked
+   *  before attempts.rules.ts reads it: a mistake in it must never cost anyone their game */
+  refused?: unknown;
+  /** the stream program isn't the one this PC was started with: { from, to } */
+  streamChanged?: unknown;
+  /** the PC's clock jumped since the session began: `{ seconds, now }`, its own time now in milliseconds */
+  clockJump?: unknown;
 };
 
 export type LaunchStateName = 'queued' | 'opening' | 'sign_in' | 'starting' | 'running' | 'closed' | 'failed';

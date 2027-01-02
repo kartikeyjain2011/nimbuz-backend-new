@@ -53,6 +53,7 @@ export type ActivityType =
   | 'rig.game_closed'
   | 'rig.changed'
   | 'rig.conflict'
+  | 'rig.program_refused'
   | 'crash.api_restart'
   | 'crash.machine_restart'
   | 'crash.stream_restart'
@@ -66,6 +67,7 @@ export type ActivityType =
   | 'tamper.game_mismatch'
   | 'tamper.clock_jump'
   | 'tamper.metric_gap'
+  | 'tamper.program_refused'
   | 'admin.viewed'
   | 'admin.acted';
 

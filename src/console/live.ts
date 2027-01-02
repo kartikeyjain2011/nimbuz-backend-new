@@ -1,3 +1,4 @@
+import { countedUp } from '../infra/attempts';
 import type { PrismaService } from '../prisma/prisma.service';
 
 /** What somebody has to look at: false passes and signatures, a second account, a lock that was touched. */
@@ -47,5 +48,5 @@ export async function liveNow(db: PrismaService, environment = process.env.NIMBU
         (SELECT COALESCE(jsonb_agg(jsonb_build_object('ip', host(a."ip"), 'country', a."country", 'times', a."times") ORDER BY a."times" DESC), '[]') FROM "ClientAddress" a WHERE a."eventId" = e."id" OR (e."sessionId" IS NOT NULL AND a."sessionId" = e."sessionId" AND a."via" = 'session')) AS "from"
       FROM "PlayEvent" e LEFT JOIN "User" u ON u."id" = e."userId" WHERE ${SIGNALS} ORDER BY e."seq" DESC LIMIT 25`),
   ]);
-  return { at: new Date().toISOString(), players, waiting, pcs, servers, today, hours, signals };
+  return { at: new Date().toISOString(), players, waiting, pcs, servers, today, hours, signals: await countedUp(db, signals as { type: string; sessionId: string | null; data: unknown }[]) };
 }

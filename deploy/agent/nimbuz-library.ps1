@@ -579,6 +579,7 @@ function Invoke-Open($O) {
     empty = -not $same  # looked: nobody's sign-in was here
     waits = [bool]($wait -and -not $running.Count); volume = [string]$O.volume; path = [string]$O.path
     productId = [string]$O.productId; namespace = [string]$O.namespace; appName = [string]$O.appName
+    refusals = $(if ($same -and (Get-Prop $state 'refusals')) { $state.refusals } else { New-Refusals }); clock = $(if ($same -and (Get-Prop $state 'clock')) { $state.clock } else { New-Clock $programs })
   }
   $title = Split-Path $folder -Leaf
   $fresh = $mine.waits -and (Test-FreshPage ([string]$O.launcher) $player $programs)
@@ -1037,13 +1038,16 @@ function Stop-Others($State, $Programs, $SignedIn) {
 
 # Nothing to say while nothing changes: the PC looks by itself, some times a second, and answers at the moment something happens, at the
 # latest after $Seconds. So the end of a game or of a store is known at once, and a game doesn't share its processors with somebody who
-# asks all the time. What ends the wait: the game or the store is gone, somebody signed in, a program starts that wasn't there, the
-# black screen is gone, Windows wrote the program rules again, or the one who asked has something to say (wake.txt)
+# asks all the time. What ends the wait: the game or the store is gone, somebody signed in, a program starts that wasn't there, Windows
+# refused one that it hadn't refused before, the black screen is gone, Windows wrote the program rules again, or the one who asked has
+# something to say (wake.txt)
 $WakeFile = Join-Path $StateDir 'wake.txt'
 function Wait-Change([int]$Seconds) {
-  $s = Read-State
-  if (-not $s -or -not (Get-Prop $s 'folder') -or (Get-Prop $s 'cleaned') -or (Get-Prop $s 'error')) { return }
-  $w = [Diagnostics.Stopwatch]::StartNew(); $programs = Get-Programs
+  $s = Read-State; $w = [Diagnostics.Stopwatch]::StartNew()
+  # the start was refused: nothing happens here until the player tries again or leaves, and then wake.txt is there
+  if (Get-Prop $s 'error') { while ($w.ElapsedMilliseconds -lt $Seconds * 1000 -and -not (Test-Path -LiteralPath $WakeFile)) { Start-Sleep -Milliseconds 200 }; Remove-Item -LiteralPath $WakeFile -Force -ErrorAction SilentlyContinue; return }
+  if (-not $s -or -not (Get-Prop $s 'folder') -or (Get-Prop $s 'cleaned')) { return }
+  $programs = Get-Programs
   $known = @{}; foreach ($p in $programs) { $known[[int]$p.ProcessId] = $true }
   $shell = @($programs | Where-Object { $_.ExecutablePath -eq $SeatExe } | ForEach-Object { [int]$_.ProcessId }) + 0 | Select-Object -First 1
   $written = { -join ($RuleKinds | ForEach-Object { [IO.File]::GetLastWriteTimeUtc((Get-RulePath $_)).Ticks }) }; $rules = & $written
@@ -1053,10 +1057,14 @@ function Wait-Change([int]$Seconds) {
     foreach ($p in [Diagnostics.Process]::GetProcesses()) { if ($p.SessionId -ne 0 -and -not $known.ContainsKey($p.Id)) { return $true } }
     return $false
   }
+  # once a second the number of the newest line in Windows' log, and only when that has changed the log itself. What was refused before is
+  # only counted, with the next look: something that tries again and again can't keep this PC busy
+  $player = Get-Player; $ends = @{}; foreach ($kind in $RefusedIn.Keys) { $ends[$kind] = Get-Prop (Get-Prop (Get-Prop $s 'refusals') 'from') $kind }
+  $tried = { try { foreach ($kind in $RefusedIn.Keys) { $end = Get-LogEnd $RefusedIn[$kind][0]; if ($end -ne $ends[$kind]) { $ends[$kind] = $end; if (Read-Refused $s $player -Peek) { return $true } } } } catch { }; return $false }
   if (Get-Prop $s 'lastSeenAt') {
     $game = Select-Running $programs $s.folder | Sort-Object CreationDate | Select-Object -First 1; $back = 900
     if ($game) {
-      for ($i = 1; Test-There $game.ProcessId; $i++) { if ($w.ElapsedMilliseconds -ge $Seconds * 1000 -or ($i % 5 -eq 0 -and (& $news))) { return }; Start-Sleep -Milliseconds 100 }
+      for ($i = 1; Test-There $game.ProcessId; $i++) { if ($w.ElapsedMilliseconds -ge $Seconds * 1000 -or ($i % 5 -eq 0 -and (& $news)) -or ($i % 9 -eq 0 -and (& $tried))) { return }; Start-Sleep -Milliseconds 100 }
       $s.lastSeenAt = [DateTime]::UtcNow.ToString('o'); Write-State $s; $back = 1500  # the last look may be seconds old
     }
     # one that opens itself again to apply a setting is back in a moment: some new program, and then it is looked at whether it's the game
@@ -1071,7 +1079,7 @@ function Wait-Change([int]$Seconds) {
   if (-not (Get-Prop $s 'waits')) { $Seconds = [Math]::Min($Seconds, 2) }
   $names = @($LauncherPrograms[[string]$s.launcher] | ForEach-Object { $_ -replace '\.exe$', '' }); $main = @($programs | Where-Object { $LauncherPrograms[[string]$s.launcher] -contains $_.Name } | Sort-Object CreationDate | ForEach-Object { [int]$_.ProcessId }) + 0 | Select-Object -First 1
   $up = { ($main -and (Test-There $main)) -or [bool]@(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { try { -not $_.HasExited } catch { $true } }).Count }
-  $player = Get-Player; $wasIn = [bool](Get-Prop $s 'wasIn'); $in = Test-SignedIn $s.launcher $player $programs 0 $wasIn
+  $wasIn = [bool](Get-Prop $s 'wasIn'); $in = Test-SignedIn $s.launcher $player $programs 0 $wasIn
   for ($i = 1; $w.ElapsedMilliseconds -lt $Seconds * 1000; $i++) {
     Start-Sleep -Milliseconds 100
     if ((Get-Prop $s 'wasUp') -and -not (& $up)) {
@@ -1081,6 +1089,7 @@ function Wait-Change([int]$Seconds) {
       return
     }
     if ($i % 3 -eq 0 -and ((Test-SignedIn $s.launcher $player $programs 0 $wasIn) -ne $in -or (& $news))) { return }
+    if ($i % 8 -eq 0 -and (& $tried)) { return }
   }
 }
 
@@ -1090,7 +1099,7 @@ function Get-Facts {
   # owned: null = the store hasn't said yet. It has to be there from the start: strict mode stops at a value that isn't
   $facts = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; owned = $null; reloads = [int](Get-Prop $s 'reloads') }
   if (Get-Prop $s 'error') { $facts.error = [string]$s.error; return $facts }
-  if (Get-Prop $s 'cleaned') { $facts.cleaned = $true; return $facts }
+  if (Get-Prop $s 'cleaned') { $facts.cleaned = $true; Add-Said $facts $s; return $facts }
 
   $now = [DateTime]::UtcNow
   $programs = Get-Programs
@@ -1177,13 +1186,12 @@ function Get-Facts {
   $faults = @(Get-SeatFaults $player $programs | Select-Object -Unique)
   if ($faults.Count -and (Get-Prop $s 'fault')) { $facts.broken = $faults; Write-Note "the lock was broken: $($faults -join ', ')" }
   if ([bool]$faults.Count -ne [bool](Get-Prop $s 'fault')) { Add-Member -InputObject $s -NotePropertyName fault -NotePropertyValue ([bool]$faults.Count) -Force; Write-State $s }
-  $refused = @(Get-Refused ([DateTime]::Parse([string]$s.openedAt, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()))
-  $seen = @(Get-Prop $s 'refused' | Where-Object { $_ })
-  if (@($refused | Where-Object { $seen -notcontains $_ }).Count) {
-    Write-Note "Windows refused to start for the player: $((@($refused | Where-Object { $seen -notcontains $_ })) -join ', ')"
-    Add-Member -InputObject $s -NotePropertyName refused -NotePropertyValue $refused -Force; Write-State $s
+  # what Windows refused to the player since the last look
+  $new = @(); try { $new = @(Read-Refused $s $player) } catch { Write-Note "what was refused: $($_.Exception.Message)" }
+  if ($new.Count) {
+    Write-Note "Windows refused to start for the player: $($new -join ', ')"
     # the launcher has just updated the game, so its program is a new one: learn it, and ask once more
-    if (@($refused | Where-Object { $_ -like '*\' + (Split-Path $s.folder -Leaf) + '\*' }).Count -and -not (Get-Prop $s 'waits') -and -not (Get-Prop $s 'relearned')) {
+    if (@($s.refusals.list | Where-Object { $_.place -eq 'game' }).Count -and -not (Get-Prop $s 'waits') -and -not (Get-Prop $s 'relearned')) {
       Import-Module AppLocker; $known = Read-Known
       if ((Get-KnownPrograms $s.folder $known).updated -and (Set-GameRules $s.folder)) {
         Add-Member -InputObject $s -NotePropertyName relearned -NotePropertyValue $true -Force; Write-State $s
@@ -1192,6 +1200,7 @@ function Get-Facts {
       }
     }
   }
+  Add-Attempts $facts $s $programs
   $stopped = @(Stop-Others $s $programs $facts.signedIn | Select-Object -Unique)
   if ($stopped.Count) { $facts.blocked = $stopped; Start-Sleep -Milliseconds 300; $programs = Get-Programs }
   # some games hand over to a second store (Battlefield on Steam: the EA app), and that one wants its own sign-in
@@ -1588,10 +1597,114 @@ function Get-SeatFaults($Player, $Programs) {
   }
 }
 
-# What Windows refused to start for the player in this session. Often a launcher that wanted to show a folder or a page
-function Get-Refused([DateTime]$Since) {
-  @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8004; StartTime = $Since } -MaxEvents 40 -ErrorAction SilentlyContinue |
-    ForEach-Object { ([regex]::Match($_.Message, '^(.+?\.exe)', 'IgnoreCase')).Groups[1].Value } | Where-Object { $_ } | Select-Object -Unique)
+# ── What the player tried ────────────────────────────────────────────────────────────────────────────────────────────
+
+# Windows writes down every program that its rules refuse, and who tried to start it. Counted here per session and said with every answer,
+# because this PC forgets everything afterwards. Only the file's name, what kind of folder it lies in, who tried, how often: never a
+# path, a command line, a window's title or anything about an account. What it means is decided by the backend (attempts.rules.ts).
+# None of this may ever stop a session: whatever fails here is left out
+$RefusedIn = [ordered]@{ exe = @('Microsoft-Windows-AppLocker/EXE and DLL', 8004); app = @('Microsoft-Windows-AppLocker/Packaged app-Execution', 8022) }
+$MostRefused = 40
+# The number of the newest line in one of these logs
+function Get-LogEnd([string]$Log) { $i = [Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogInformation($Log, [Diagnostics.Eventing.Reader.PathType]::LogName); return [Math]::Max([int64]0, [int64]$i.OldestRecordNumber + [int64]$i.RecordCount - 1) }
+# From here on it counts. What was refused before belongs to the start of Windows. A log that can't be read: nothing is counted from it
+function New-Refusals {
+  $from = [ordered]@{}; foreach ($kind in $RefusedIn.Keys) { $from[$kind] = $(try { Get-LogEnd $RefusedIn[$kind][0] } catch { [int64]::MaxValue }) }
+  return [pscustomobject]@{ from = [pscustomobject]$from; list = @(); more = 0 }
+}
+function Get-PlaceOf([string]$Path, $Player, [string]$Folder) {
+  $p = $Path -replace '^\\\?\?\\', '' -replace '^(\\SystemRoot|%WINDIR%)\\', "$env:SystemRoot\" -replace '^%SYSTEM32%\\', "$env:SystemRoot\System32\" -replace '^%OSDRIVE%\\', "$env:SystemDrive\" -replace '^%PROGRAMFILES%\\', "$env:ProgramFiles\"
+  $home_ = Get-Reg "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Player.sid)" 'ProfileImagePath'
+  $in = { param($dir) $dir -and $p.StartsWith($dir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }
+  if ((& $in "$home_\AppData\Local\Temp") -or (& $in "$env:SystemRoot\Temp")) { return 'temp' }
+  if (& $in "$home_\AppData") { return 'appdata' }
+  # where people keep their files. Everything else in there is made by programs
+  if (& $in $home_) { return $(if ($p.Substring($home_.Length) -match '^\\(Desktop|Documents|Downloads|Pictures|Music|Videos)\\') { 'user' } else { 'appdata' }) }
+  if (& $in $env:SystemRoot) { return 'system' }
+  if ((& $in $env:ProgramFiles) -or (& $in ${env:ProgramFiles(x86)})) { return 'programs' }
+  if (& $in $Folder) { return 'game' }
+  if (& $in $Folder.Substring(0, 3)) { return 'library' }
+  return 'other'
+}
+# Adds what is new to the state, and returns the files that were refused for the first time in this session. -Peek: only whether there is one,
+# and nothing is read twice for that
+$Peeked = @{}; $TriedBy = @{}
+function Read-Refused($State, $Player, [switch]$Peek) {
+  $r = Get-Prop $State 'refusals'; if (-not $r -or -not $Player) { return }
+  $list = New-Object Collections.Generic.List[object]; foreach ($x in @($r.list)) { if ($x) { $list.Add($x) } }
+  if ($Peek -and $list.Count -ge $MostRefused) { return $false }
+  $from = $r.from; $more = [int]$r.more; $moved = $false; $new = New-Object Collections.Generic.List[string]; $places = @{}
+  foreach ($kind in $RefusedIn.Keys) {
+    $last = [int64]$from.$kind; if ($last -eq [int64]::MaxValue) { continue }
+    if ($Peek) { $last = [Math]::Max($last, [int64]$Peeked[$kind]) }
+    $reader = $null
+    try {
+      # opening a log is what costs, and most of the time nothing was written
+      $end = Get-LogEnd $RefusedIn[$kind][0]; if ($end -le $last) { continue }
+      $reader = New-Object Diagnostics.Eventing.Reader.EventLogReader (New-Object Diagnostics.Eventing.Reader.EventLogQuery $RefusedIn[$kind][0], ([Diagnostics.Eventing.Reader.PathType]::LogName), "*[System[EventID=$($RefusedIn[$kind][1]) and EventRecordID>$last]]")
+      for ($n = 0; $n -lt 400; $n++) {
+        $e = $reader.ReadEvent(); if (-not $e) { $last = [Math]::Max($last, $end); $moved = $true; break }
+        try {
+          $last = [int64]$e.RecordId; $moved = $true
+          $d = ([xml]$e.ToXml()).DocumentElement; $v = { param($name) $x = $d.SelectSingleNode("//*[local-name()='$name']"); if ($x) { $x.InnerText.Trim() } else { '' } }
+          if ((& $v 'TargetUser') -ne $Player.sid) { continue }
+          $path = $(if ($kind -eq 'app') { & $v 'Package' } else { & $v 'FullFilePath' }); if (-not $path) { $path = & $v 'FilePath' }; if (-not $path) { continue }
+          $place = $places[$path]; if (-not $place) { $place = $(if ($kind -eq 'app') { 'app' } else { Get-PlaceOf $path $Player ([string]$State.folder) }); $places[$path] = $place }
+          $name = ($path -split '[\\/]')[-1].ToLowerInvariant(); if ($name.Length -gt 80) { $name = $name.Substring(0, 80) }
+          $had = $null; foreach ($x in $list) { if ($x.program -ceq $name -and $x.place -ceq $place) { $had = $x; break } }
+          if ($had) { if (-not $Peek) { $had.times = [int]$had.times + 1 }; continue }
+          # who tried: the event has its number. Looked up at once, it may be gone a moment later
+          $by = [string]$TriedBy["$kind $last"]; if (-not $by) { try { $p = Get-Process -Id $e.ProcessId -ErrorAction Stop; if ($p.StartTime -le $e.TimeCreated) { $by = "$($p.ProcessName).exe".ToLowerInvariant() } } catch { } }
+          if ($Peek) { $TriedBy["$kind $last"] = $by; return $true }
+          if ($list.Count -ge $MostRefused) { $more++; continue }
+          $signer = & $v 'Fqbn'  # Windows has checked it
+          $list.Add([pscustomobject]@{ program = $name; place = $place; times = 1; by = $by; signed = [bool]($signer -and $signer -ne '-') }); $new.Add($path)
+        } finally { $e.Dispose() }
+      }
+    } catch {
+      # the other log still counts
+      if (-not $Peek -and -not (Get-Prop $State 'refusedUnread')) { Add-Member -InputObject $State -NotePropertyName refusedUnread -NotePropertyValue $true -Force; $moved = $true; Write-Note "what was refused can't be read: $($_.Exception.Message)" }
+    } finally { if ($reader) { $reader.Dispose() } }
+    if ($Peek) { $Peeked[$kind] = $last } else { $from.$kind = $last }
+  }
+  if ($Peek) { return $false }
+  if ($moved) { Add-Member -InputObject $State -NotePropertyName refusals -NotePropertyValue ([pscustomobject]@{ from = $from; list = $list.ToArray(); more = $more }) -Force; Write-State $State }
+  return $new.ToArray()
+}
+
+# Two more things, which only an administrator could do: another stream program than the one this PC was started with, and another time.
+# No player is one. Whoever becomes one anyway can hide this as well, so it is a hint and no protection
+$StreamFile = Join-Path $StateDir 'stream.json'
+function Get-Print([string]$Path) { $h = [Security.Cryptography.SHA256]::Create(); $s = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete'); try { return [BitConverter]::ToString($h.ComputeHash($s)).Replace('-', '') } finally { $s.Dispose(); $h.Dispose() } }
+function Get-StreamPath($Programs) { $Programs | Where-Object { $_.Name -eq 'NimbusStreamServer.exe' -and $_.ExecutablePath } | Select-Object -First 1 -ExpandProperty ExecutablePath }
+# When this PC gets ready, with nobody here yet: as it came from the shared Windows
+function Save-Stream {
+  $path = Get-StreamPath (Get-Programs); if (-not $path) { return }; $f = New-Object IO.FileInfo $path
+  [IO.File]::WriteAllText($StreamFile, (Write-Json ([ordered]@{ path = $path; size = $f.Length; time = [string]$f.LastWriteTimeUtc.Ticks; print = Get-Print $path })))
+}
+# Mostly only its place, size and time are compared; the file itself is read when one of them differs, and once when the session is over
+function Get-StreamChange($Programs, [switch]$Full) {
+  if (-not (Test-Path -LiteralPath $StreamFile)) { return }
+  $was = Read-Text $StreamFile | ConvertFrom-Json; $path = Get-StreamPath $Programs; if (-not $path) { $path = [string]$was.path }; $f = New-Object IO.FileInfo $path
+  if (-not $Full -and $path -eq $was.path -and $f.Length -eq [int64]$was.size -and [string]$f.LastWriteTimeUtc.Ticks -eq [string]$was.time) { return }
+  $is = Get-Print $path; if ($is -ne [string]$was.print) { return [ordered]@{ from = ([string]$was.print).Substring(0, 16); to = $is.Substring(0, 16) } }
+}
+# The time of day against the counter that only ever goes forward. Windows corrects its clock by a second or two, never by minutes
+function Get-Boot($Programs) { $w = $Programs | Where-Object { $_.Name -eq 'wininit.exe' } | Select-Object -First 1; return "$($w.ProcessId) $($w.CreationDate.ToUniversalTime().Ticks)" }
+function New-Clock($Programs) { try { return [pscustomobject]@{ wall = [string][DateTime]::UtcNow.Ticks; up = [string][Diagnostics.Stopwatch]::GetTimestamp(); boot = Get-Boot $Programs } } catch { return $null } }
+function Get-ClockJump($State, $Programs) {
+  $c = Get-Prop $State 'clock'; if (-not $c -or (Get-Boot $Programs) -ne [string]$c.boot) { return 0 }  # Windows itself started again: so did the counter
+  return [int64](([DateTime]::UtcNow.Ticks - [int64]$c.wall) / 1e7 - ([Diagnostics.Stopwatch]::GetTimestamp() - [int64]$c.up) / [Diagnostics.Stopwatch]::Frequency)
+}
+# What was said when the session ended, once more: that answer may have got lost
+function Add-Said($Facts, $State) { foreach ($name in 'refused', 'streamChanged') { $said = Get-Prop $State $name; if ($null -ne $said) { $Facts[$name] = $said } } }
+function Add-Attempts($Facts, $State, $Programs, [switch]$Full) {
+  try { $r = Get-Prop $State 'refusals'; if ($r -and (@($r.list).Count -or [int]$r.more)) { $Facts['refused'] = [ordered]@{ list = @($r.list); more = [int]$r.more } } } catch { }
+  # the other two can wait: about one look in a minute, and the last one of a session
+  if (-not $Full -and [DateTime]::UtcNow.Second -ge 10) { return }
+  try { $x = Get-StreamChange $Programs -Full:$Full; if ($x) { $Facts['streamChanged'] = $x } } catch { }
+  # with the time it is here now: Windows may have put its clock right, and only the backend can tell
+  try { $j = Get-ClockJump $State $Programs; if ([Math]::Abs($j) -ge 120) { $Facts['clockJump'] = [ordered]@{ seconds = $j; now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } } } catch { }
 }
 
 # Pages a launcher may open: to sign in with the store itself, or with Google, Apple, Xbox, PlayStation, Nintendo, Facebook
@@ -1711,6 +1824,7 @@ function Invoke-Close($O) {
   $done = [ordered]@{ id = [string]$O.id; attempt = 1; cleaned = $true }
   if (-not $s -or $s.id -ne $O.id) { return $done }
   $done.attempt = [int]$s.attempt
+  Add-Said $done $s
   if ((Get-Prop $s 'error') -or (Get-Prop $s 'cleaned')) { return $done }
 
   $before = @($s.before | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
@@ -1734,7 +1848,10 @@ function Invoke-Close($O) {
   try { Save-Trace $s } catch { Write-Note "trace: $($_.Exception.Message)" }
   Unregister-ScheduledTask -TaskName $OpenTask -Confirm:$false -ErrorAction SilentlyContinue
   Set-Screen 'Session over. Signing out.'
-  Write-State ([ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; cleaned = $true })
+  # also what the player tried in the last moment before it ended
+  try { [void]@(Read-Refused $s $player) } catch { }; Add-Attempts $done $s (Get-Programs) -Full
+  $end = [ordered]@{ id = [string]$s.id; attempt = [int]$s.attempt; cleaned = $true }; Add-Said $end ([pscustomobject]$done)
+  Write-State $end
   return $done
 }
 
@@ -2028,7 +2145,7 @@ function Invoke-Ready($O) {
     if (Set-StreamSettings $settings) { $new = $true }
     if ($new) { Restart-Service NimbusStreamService -Force }
     for ($i = 0; $i -lt 40 -and -not $answer.address; $i++) { $answer.address = [bool]@(Get-NetTCPConnection -State Listen -LocalPort 8443 -ErrorAction SilentlyContinue).Count; if (-not $answer.address) { Start-Sleep -Milliseconds 500 } }
-    if (-not $answer.address) { $answer.problems += 'the picture program does not answer' }
+    if (-not $answer.address) { $answer.problems += 'the picture program does not answer' } else { try { Save-Stream } catch { Write-Note "the stream program's fingerprint: $($_.Exception.Message)" } }
   } else { $answer.problems += 'no address was given' }
   try { Update-Seat (Get-Player) } catch { $answer.problems += "seat: $($_.Exception.Message)" }
   $library = Get-Library

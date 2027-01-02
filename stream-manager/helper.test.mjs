@@ -18,3 +18,19 @@ test('what the PC reports about a game never reads a value that may be missing',
     if (/^\s{2,4}\$facts\.\w+ = /.test(code)) there.add(set[0]);
   }
 });
+
+// What a player tried is shown to the team, and it leaves our house with the event log: a name, a kind of folder, who tried, how often.
+test('about a refused program the PC only says its name and general terms, and the backend knows all of them', () => {
+  const body = text.slice(text.indexOf('function Read-Refused('), text.indexOf('$StreamFile = '));
+  const said = /\$list\.Add\(\[pscustomobject\]@\{([^}]*)\}/.exec(body)[1];
+  assert.deepEqual([...said.matchAll(/(?:^|;)\s*(\w+) =/g)].map((m) => m[1]), ['program', 'place', 'times', 'by', 'signed']);
+  const places = text.slice(text.indexOf('function Get-PlaceOf('), text.indexOf('# Adds what is new to the state'));
+  const mine = [...new Set([...places.matchAll(/return [^\n]*/g)].flatMap((m) => [...m[0].matchAll(/'(\w+)'/g)].map((x) => x[1]))), 'app'];
+  const rules = readFileSync(new URL('../src/infra/attempts.rules.ts', import.meta.url), 'utf8');
+  const known = [.../export const PLACES = \[([^\]]*)\]/.exec(rules)[1].matchAll(/'(\w+)'/g)].map((m) => m[1]);
+  assert.deepEqual(mine.sort(), known.sort());
+});
+
+test('a fault in what the PC says about attempts can never stop a look or the end of a session', () => {
+  for (const line of text.split('\n').filter((l) => /\b(Read-Refused|Get-StreamChange|Get-ClockJump|Save-Stream)\b/.test(l) && !/^\s*(#|function )/.test(l))) assert.match(line, /\btry \{/, line.trim().slice(0, 120));
+});

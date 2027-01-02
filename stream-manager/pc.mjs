@@ -209,6 +209,8 @@ export class Pc {
     this.storesReady = false;
     this.coldAt = null;
     this.cold = '';
+    // somebody wanted it to start as new, and a player came first: this is that start
+    if (this.wants?.startsWith('fresh')) this.wants = this.wants === 'fresh-scan' ? 'scan' : null;
     await this.kube.deleteVmi(this.name);
     for (const until = this.now() + 420e3; ; ) {
       await sleep(3000, null, { signal });

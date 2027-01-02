@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PlanId, Prisma } from '@prisma/client';
 import { activePlan, PLANS, PRICES } from '../common/plans';
+import { countedUp } from '../infra/attempts';
 import { InventoryService } from '../infra/inventory.service';
 import { CPUS, loadOf, PcLoadService } from '../infra/pc-load.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -71,7 +72,7 @@ export class ReportsService {
         FROM "HostSample" x, span WHERE x."sessionId" = ${id} GROUP BY 1 ORDER BY 1`,
       this.addressesOf(Prisma.sql`a."sessionId" = ${id}`),
     ]);
-    return { session, events, stream, pc, addresses };
+    return { session, events: await countedUp(this.prisma, events.map((e) => ({ ...e, type: String(e.type), sessionId: id as string | null, data: e.data }))), stream, pc, addresses };
   }
 
   /* ---------- players ---------- */
@@ -155,7 +156,7 @@ export class ReportsService {
     const like = r.q?.trim() && holding(r.q);
     const rows = await this.prisma.$queryRaw<(Row & { seq: bigint })[]>`
       SELECT e."seq", e."id", e."at", e."type", e."userId", u."name" AS "player", u."email", e."gameSlug", g."title" AS "game", e."regionId", e."queueEntryId", e."sessionId", e."trialPassId", e."rigName" AS "pc", e."reason", e."data", b."name" AS "by",
-        (SELECT COALESCE(jsonb_agg(jsonb_build_object('ip', host(a."ip"), 'country', a."country", 'times', a."times") ORDER BY a."times" DESC), '[]') FROM "ClientAddress" a WHERE a."eventId" = e."id") AS "from"
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('ip', host(a."ip"), 'country', a."country", 'times', a."times") ORDER BY a."times" DESC), '[]') FROM "ClientAddress" a WHERE a."eventId" = e."id" OR (a."sessionId" = e."sessionId" AND a."via" = 'session' AND ${Prisma.raw(SIGNALS)})) AS "from"
       FROM "PlayEvent" e LEFT JOIN "User" u ON u."id" = e."userId" LEFT JOIN "Game" g ON g."slug" = e."gameSlug" LEFT JOIN "User" b ON b."id" = e."data"->>'by'
       WHERE ${and([
         r.user && Prisma.sql`(${r.user} IN (e."userId", u."email"))`,
@@ -170,7 +171,7 @@ export class ReportsService {
         like && Prisma.sql`(u."name" ILIKE ${like} OR u."email" ILIKE ${like} OR g."title" ILIKE ${like} OR e."rigName" ILIKE ${like} OR e."type" ILIKE ${like} OR e."reason" ILIKE ${like})`,
       ])}
       ORDER BY e."seq" DESC LIMIT ${r.take ?? 200}`;
-    return rows.map((e) => ({ ...e, seq: Number(e.seq) }));
+    return countedUp(this.prisma, rows.map((e) => ({ ...e, seq: Number(e.seq), type: String(e.type), sessionId: e.sessionId as string | null, data: e.data })));
   }
 
   /* ---------- PCs and cards ---------- */

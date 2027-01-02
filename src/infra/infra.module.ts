@@ -6,7 +6,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { PlanId } from '@prisma/client';
-import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
+import { Allow, ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIP, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
 import { ActivityLog } from '../activity/activity-log.service';
 import { Public } from '../auth/auth';
 import { ForTheTeam } from '../common/admin.guard';
@@ -76,6 +76,10 @@ class LaunchFactsDto implements LaunchFacts {
   @IsOptional() @IsNumber() ranSeconds?: number | null;
   @IsOptional() @IsNumber() goneSeconds?: number | null;
   @IsOptional() @IsBoolean() cleaned?: boolean;
+  // not checked here: a mistake in these must never cost anyone their game (attempts.rules.ts)
+  @Allow() refused?: unknown;
+  @Allow() streamChanged?: unknown;
+  @Allow() clockJump?: unknown;
 }
 
 class RigSetupDto {

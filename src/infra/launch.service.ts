@@ -5,6 +5,7 @@ import { COMPANIONS, launcherFrom, LAUNCHERS, storePage } from '../games/launch-
 import { pixels, PLANS } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { retrying, type Tx } from '../prisma/sql';
+import { AttemptsNote } from './attempts';
 import { isInside, launchMessage, nextStep, reloadAnswer, storeStartedIt, tellsSignIn, type LaunchFacts } from './launch.rules';
 
 /** What a machine is told. It checks every part against its own launcher's records before it does anything. */
@@ -57,7 +58,10 @@ export class LaunchService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: ActivityLog,
-  ) {}
+  ) {
+    this.attempts = new AttemptsNote(prisma, events);
+  }
+  private readonly attempts: AttemptsNote;
 
   /** Which installed copy a new session gets, on the library its machine has. Null = no library is known yet. */
   async pick(tx: Tx, gameSlug: string, rigName: string, wanted?: string): Promise<{ id: string; launcher: string } | null> {
@@ -107,6 +111,8 @@ export class LaunchService {
     const answer = await this.exchange(vm, facts, clean);
     // the store or the game was closed: the session ends now, not when somebody looks the next time
     if (answer.closed) this.closed();
+    // what the player tried there, also when it is the last thing we hear of a session. After everything else, and it never fails
+    if (facts) await this.attempts.note(vm, facts);
     return { order: answer.order, watch: answer.watch };
   }
   /** Called when a launch was closed. The sessions listen (PlayWorkerService). */

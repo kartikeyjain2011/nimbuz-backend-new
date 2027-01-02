@@ -63,6 +63,18 @@ test('after a session the PC is started as new before it is reported clean', asy
   assert.equal(pc.resets, 1);
 });
 
+// seen on 2 January 2027: new games came in, the PC was to start as new for them, and a player was faster. It started twice afterwards
+test('a start for new games and the one after a session are one start', async () => {
+  for (const [wish, left] of [['fresh', null], ['fresh-scan', 'scan'], ['scan', 'scan']]) {
+    const c = cluster(); c.add('pc-1');
+    const answers = [{ order: { do: 'clean', id: 's' } }], pc = make(c, () => answers.shift() ?? {});
+    pc.wants = wish;
+    await pc.turn(AbortSignal.timeout(20_000));
+    assert.equal(pc.wants, left);
+    assert.deepEqual(c.deleted, ['pc-1']);
+  }
+});
+
 test('never touches a PC that keeps its disk, like golden', async () => {
   const c = cluster({ disposable: false }); c.add('pc-1');
   const pc = make(c, () => ({ order: { do: 'clean', id: 's' } }));
