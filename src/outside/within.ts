@@ -8,3 +8,6 @@ export async function within<T>(ms: number, work: Promise<T>, what: string): Pro
     clearTimeout(timer);
   }
 }
+
+/** Why something failed, for the people who run this. What customers read says less: the real reason is its `cause`. */
+export const reason = (e: unknown) => ((e as { cause?: Error }).cause?.message ?? (e as Error).message ?? String(e)).slice(0, 500);

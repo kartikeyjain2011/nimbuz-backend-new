@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { BadGatewayException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BILLING_MONTHS, PLANS, price, type ActivePlanId } from '../common/plans';
+import { reason } from '../outside/within';
 
 const API = 'https://api.razorpay.com/v1';
 
@@ -43,12 +44,14 @@ const safeEqual = (a: string, b: string) => {
 const UNAVAILABLE = { code: 'PAYMENTS_UNAVAILABLE', message: "Payments aren't available right now. Please try again later." };
 const REFUSED = { code: 'PAYMENT_REFUSED', message: "This payment couldn't be processed. Please try again, or contact support." };
 
-/** Razorpay has never heard of this id. */
+/** Razorpay has never heard of this id, or it is an order older than 180 days: those it no longer shows. */
 export class NotAtRazorpay extends BadGatewayException {
-  constructor() {
-    super(REFUSED);
+  constructor(said?: string) {
+    super(REFUSED, { cause: new Error(said ?? 'Razorpay does not know it') });
   }
 }
+/** Razorpay takes no time before this one: 1 January 2000. */
+const EARLIEST = 946_684_800;
 
 @Injectable()
 export class RazorpayService {
@@ -66,17 +69,19 @@ export class RazorpayService {
     try {
       res = await fetch(`${API}${path}`, { method, headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000) });
     } catch (e) {
-      this.log.error(`${method} ${path}: Razorpay can't be reached: ${(e as Error).message}`);
-      throw new ServiceUnavailableException(UNAVAILABLE);
+      const said = `Razorpay can't be reached: ${reason(e)}`;
+      this.log.error(`${method} ${path}: ${said}`);
+      throw new ServiceUnavailableException(UNAVAILABLE, { cause: new Error(said) });
     }
     const json = (await res.json().catch(() => ({}))) as { error?: { code?: string; description?: string; field?: string } };
     if (res.ok) return json as T;
     const { code, description, field } = json.error ?? {};
-    if (res.status === 404 || (res.status === 400 && /id provided does not exist/i.test(description ?? ''))) throw new NotAtRazorpay();
-    this.log.error(`${method} ${path}: Razorpay answered ${res.status} ${code ?? ''} ${description ?? ''}${field ? ` (${field})` : ''}${res.status === 401 ? ' — check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET' : ''}`);
+    if (res.status === 404 || (res.status === 400 && /id provided does not exist|older than \d+ days/i.test(description ?? ''))) throw new NotAtRazorpay(description);
+    const said = `Razorpay answered ${res.status} ${code ?? ''} ${description ?? ''}${field ? ` (${field})` : ''}${res.status === 401 ? ' — check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET' : ''}`, cause = new Error(said);
+    this.log.error(`${method} ${path}: ${said}`);
     // our keys, too many requests, or trouble at their end: nothing the customer can do about it
-    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) throw new ServiceUnavailableException(UNAVAILABLE);
-    throw new BadGatewayException(REFUSED);
+    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) throw new ServiceUnavailableException(UNAVAILABLE, { cause });
+    throw new BadGatewayException(REFUSED, { cause });
   }
 
   /**
@@ -142,13 +147,13 @@ export class RazorpayService {
   }
 
   fetchOrder = (id: string) => this.rz<RzOrder>(`/orders/${encodeURIComponent(id)}`);
-  /** Null = Razorpay doesn't know it. */
+  /** Null = Razorpay doesn't know it, or no longer shows it. */
   findOrder = (id: string) => this.fetchOrder(id).catch((e) => { if (e instanceof NotAtRazorpay) return null; throw e; });
   /** Every payment made since then, newest first. */
   async paymentsSince(from: Date): Promise<RzPayment[]> {
-    const all: RzPayment[] = [];
+    const all: RzPayment[] = [], since = Math.max(Math.floor(from.getTime() / 1000), EARLIEST);
     for (let skip = 0; ; skip += 100) {
-      const { items } = await this.rz<{ items: RzPayment[] }>(`/payments?count=100&skip=${skip}&from=${Math.floor(from.getTime() / 1000)}`);
+      const { items } = await this.rz<{ items: RzPayment[] }>(`/payments?count=100&skip=${skip}&from=${since}`);
       all.push(...items);
       if (items.length < 100) return all;
     }

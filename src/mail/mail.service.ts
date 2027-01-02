@@ -245,7 +245,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
     else if (!this.closing) {
       this.run = this.work().finally(() => {
         this.run = undefined;
-        if (this.again) void this.drain(); // asked for at the very last moment
+        if (this.again) return this.drain(); // asked for at the very last moment
       });
     }
     return this.run ?? Promise.resolve();

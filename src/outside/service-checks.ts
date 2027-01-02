@@ -3,6 +3,7 @@ import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@ne
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { ms } from '../prisma/sql';
+import { reason } from './within';
 
 export type Service = 'razorpay' | 'clerk' | 'mail';
 /** One thing that isn't the same on both sides. Ends of ids only: this goes to the log and to the numbers. */
@@ -92,7 +93,7 @@ export class ServiceChecks implements OnApplicationBootstrap, OnModuleDestroy {
       if (first || repaired || was.lastError) this.log.log(`${service}: ${first ? 'first look, nothing changed' : 'compared'}: ${checked} looked at, ${repaired} put right, ${open.length} to decide${open.length ? `: ${detail}` : ''}`);
       return { checked, repaired, open, also };
     } catch (e) {
-      const why = (e as Error).message.slice(0, 500);
+      const why = reason(e);
       await this.prisma.$executeRaw`UPDATE "ServiceCheck" SET "lastError" = ${why} WHERE "service" = ${service}`.catch(() => {});
       this.log.warn(`${service}: couldn't look: ${why}`);
       return null;

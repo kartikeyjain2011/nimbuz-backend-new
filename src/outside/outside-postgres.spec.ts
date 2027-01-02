@@ -32,7 +32,7 @@ const secondsAgo = (n: number) => Math.floor(Date.now() / 1000) - n;
 // Needs a migrated local database of its own, whose name starts with nimbuz_library_test.
 describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tell us, on PostgreSQL', () => {
   let db: PrismaClient, prisma: PrismaService;
-  const rz = { orders: new Map<string, Record<string, unknown>>(), payments: new Map<string, Payment>(), hooks: [] as object[], down: false, asked: 0 };
+  const rz = { orders: new Map<string, Record<string, unknown>>(), payments: new Map<string, Payment>(), hooks: [] as object[], down: false, odd: '', asked: 0 };
   const clerk = { accounts: new Map<string, Account>(), down: false, wrote: [] as string[] };
   const sent: { to: string; subject: string; messageId: string }[] = [];
   const metrics = new MetricsService();
@@ -109,6 +109,10 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
       if (rz.down) return Response.json({ error: { code: 'SERVER_ERROR', description: 'try later' } }, { status: 503 });
       const [, , what, id, more] = u.pathname.split('/'), no = () => Response.json({ error: { code: 'BAD_REQUEST_ERROR', description: 'The id provided does not exist' } }, { status: 400 });
       if (what === 'webhooks') return Response.json({ items: rz.hooks });
+      // as the real one: no times before the year 2000, and no orders older than 180 days
+      if (Number(u.searchParams.get('from') ?? 1e9) < 946_684_800) return Response.json({ error: { code: 'BAD_REQUEST_ERROR', description: 'from must be between 946684800 and 4765046400.', field: 'from' } }, { status: 400 });
+      if (what === 'orders' && id === rz.odd) return Response.json({ error: { code: 'BAD_REQUEST_ERROR', description: 'something nobody expected' } }, { status: 400 });
+      if (what === 'orders' && [...rz.payments.values()].some((p) => p.order_id === id && p.created_at < secondsAgo(180 * 86_400))) return Response.json({ error: { code: 'BAD_REQUEST_ERROR', description: 'Order older than 180 days, please use reports' } }, { status: 400 });
       if (what === 'orders') return !rz.orders.has(id) ? no() : Response.json(more === 'payments' ? { items: [...rz.payments.values()].filter((p) => p.order_id === id) } : rz.orders.get(id));
       if (what === 'payments' && !id) return Response.json({ items: [...rz.payments.values()].filter((p) => p.created_at >= Number(u.searchParams.get('from'))).slice(Number(u.searchParams.get('skip')), Number(u.searchParams.get('skip')) + 100) });
       const p = rz.payments.get(id);
@@ -123,7 +127,7 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
   });
   beforeEach(async () => {
     rz.orders.clear(); rz.payments.clear(); clerk.accounts.clear();
-    Object.assign(rz, { down: false, hooks: [{ id: 'h', url: env.RAZORPAY_WEBHOOK_URL, active: true, events: Object.fromEntries(RZ_EVENTS.map((e) => [e, true])) }] });
+    Object.assign(rz, { down: false, odd: '', hooks: [{ id: 'h', url: env.RAZORPAY_WEBHOOK_URL, active: true, events: Object.fromEntries(RZ_EVENTS.map((e) => [e, true])) }] });
     clerk.down = false; clerk.wrote.length = 0; sent.length = 0;
     // only ever on this throwaway database (checked above)
     await db.$executeRawUnsafe(`ALTER TABLE "PlayEvent" DISABLE TRIGGER USER`);
@@ -146,6 +150,15 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
       await Promise.all([a.drain(), b.drain(), a.drain(), b.drain()]);
       expect(done.sort()).toEqual(Array.from({ length: 29 }, (_, i) => `e${i + 1}`).sort());
       expect((await letters()).every((l) => l.handledAt && l.attempts === 1 && l.result === 'ok')).toBe(true);
+    });
+
+    it('a new message is due at once, not only at the next round', async () => {
+      const a = box(async () => 'ok');
+      for (let i = 1; i <= 80; i++) {
+        await a.receive('razorpay', `e${i}`, 'order.paid', {});
+        await a.drain();
+        expect(await db.webhookEvent.count({ where: { handledAt: { not: null } } })).toBe(i);
+      }
     });
 
     it('tries again when it fails, and says so when it gives up', async () => {
@@ -254,7 +267,8 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
       const signature = createHmac('sha256', 'key-secret').update(`${orderId}|${paymentId}`).digest('hex');
       await expect(a.subs.verifyOrder('user_1', orderId, paymentId, signature)).rejects.toMatchObject({ response: { code: 'PAYMENT_CONFIRMING' } });
       expect([await plan('user_1'), await a.look('razorpay')]).toEqual([null, null]);
-      expect(await db.serviceCheck.findUnique({ where: { service: 'razorpay' } })).toMatchObject({ okAt: null, lastError: expect.stringContaining("aren't available") });
+      expect(await db.serviceCheck.findUnique({ where: { service: 'razorpay' } })).toMatchObject({ okAt: null, lastError: expect.stringContaining('Razorpay answered 503 SERVER_ERROR try later') });
+      expect((await letters())[0].lastError).toContain('503'); // the real reason, not the sentence for customers
       rz.down = false;
       await db.$executeRawUnsafe(`UPDATE "WebhookEvent" SET "nextAttemptAt" = now() - interval '1 second'`);
       await settled(a);
@@ -300,10 +314,12 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
       await a.subs.settle(booked.orderId);
       await db.payment.deleteMany();
       pay(null, { ago: 90 * 86_400, amount: 1999 });
+      const ancient = pay(null, { ago: 200 * 86_400, amount: 699 });
       await a.mail.drain();
       sent.length = 0;
       const first = await a.look('razorpay');
-      expect(first!.open.map((d) => d.kind).sort()).toEqual(['not_booked', 'not_from_here', 'not_in_the_list']);
+      expect(first!.open.map((d) => d.kind).sort()).toEqual(['not_booked', 'not_from_here', 'not_from_here', 'not_in_the_list']);
+      expect(first!.open.find((d) => d.amount === 699)).toMatchObject({ id: `…${ancient.paymentId.slice(-6)}`, note: 'Razorpay no longer shows its order' });
       expect([first!.repaired, await plan('user_1'), await db.payment.count(), sent.length]).toEqual([0, null, 0, 0]);
 
       const lost = pay('user_3', { ago: 400 });
@@ -315,6 +331,20 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('what other services tel
       expect([await plan('user_3'), await plan('user_1'), mailsTo('user_3'), mailsTo('user_1')]).toEqual(['standard', null, ['Welcome to Nimbus Standard — payment received'], []]);
       expect((await db.payment.findMany({ orderBy: { createdAt: 'asc' } })).map((p) => p.id)).toEqual([booked.paymentId, lost.paymentId]);
       expect(await a.look('razorpay')).toMatchObject({ repaired: 0, open: [{ kind: 'not_booked' }] });
+    });
+
+    it('one payment that cannot be looked up does not keep us from booking the others', async () => {
+      const a = api();
+      person('user_1'); person('user_2');
+      await a.look('razorpay');
+      await db.$executeRawUnsafe(`UPDATE "ServiceCheck" SET "since" = now() - interval '1 day'`);
+      const odd = pay('user_1');
+      pay('user_2');
+      rz.odd = odd.orderId;
+      expect(await a.look('razorpay')).toMatchObject({ repaired: 1, open: [{ kind: 'cannot_look', id: `…${odd.paymentId.slice(-6)}`, note: expect.stringContaining('something nobody expected') }] });
+      expect([await plan('user_1'), await plan('user_2')]).toEqual([null, 'standard']);
+      rz.odd = '';
+      expect([await a.look('razorpay').then((f) => f!.repaired), await plan('user_1')]).toEqual([1, 'standard']);
     });
 
     it('notices: money the bank holds, a receipt that is missing, money given back, an account that is gone, a webhook that is off', async () => {

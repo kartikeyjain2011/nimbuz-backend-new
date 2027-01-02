@@ -1,8 +1,9 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { Inbox } from '../outside/inbox.service';
 import { ServiceChecks, tail, type Difference, type Found, type Look } from '../outside/service-checks';
+import { reason } from '../outside/within';
 import { PrismaService } from '../prisma/prisma.service';
 import { RazorpayService, RZ_EVENTS, type RzPayment } from './razorpay.service';
 import { SubscriptionsService } from './subscriptions.service';
@@ -11,6 +12,9 @@ const EVERY_MS = 10 * 60_000;
 const DAYS_BACK = 35;
 /** Paid a moment ago: the browser and Razorpay's message are still on their way. */
 const ON_ITS_WAY_MS = 3 * 60_000;
+
+const paidAt = (p: RzPayment) => (p.created_at ?? 0) * 1000;
+const about = (p: RzPayment, kind: string, note?: string): Difference => ({ kind, id: tail(p.id), at: new Date(paidAt(p)).toISOString().slice(0, 16) + 'Z', amount: p.amount / 100, note });
 
 /**
  * Every ten minutes: is every payment at Razorpay also in our books? For the customer who closes the page right after
@@ -41,20 +45,19 @@ export class PaymentsComparison implements OnModuleInit {
     const known = await this.known(payments);
     const open: Difference[] = [], also = { paid: 0, elsewhere: 0 };
     let repaired = 0;
-    for (const p of payments) {
-      const at = (p.created_at ?? 0) * 1000, k = known.get(p.id)!;
-      const tell = (kind: string, note?: string) => void open.push({ kind, id: tail(p.id), at: new Date(at).toISOString().slice(0, 16) + 'Z', amount: p.amount / 100, note });
+    const one = async (p: RzPayment) => {
+      const at = paidAt(p), k = known.get(p.id)!, tell = (kind: string, note?: string) => void open.push(about(p, kind, note));
       if (p.status === 'captured') also.paid++;
-      if (p.status === 'created' || now - at < ON_ITS_WAY_MS) continue;
+      if (p.status === 'created' || now - at < ON_ITS_WAY_MS) return;
 
       const order = !k.booked && !(p.status === 'failed' && k.listed) && p.order_id ? await this.razorpay.findOrder(p.order_id) : null;
       if (!k.booked && !(order?.notes?.userId && order.notes.plan)) {
         // the account is used for other things too, and was before this system
         if (p.status === 'captured') {
           also.elsewhere++;
-          if (first) tell('not_from_here', p.invoice_id ? 'of an auto-renewing subscription' : p.order_id ? 'an order without a player' : 'without an order');
+          if (first) tell('not_from_here', p.invoice_id ? 'of an auto-renewing subscription' : !p.order_id ? 'without an order' : order ? 'an order without a player' : 'Razorpay no longer shows its order');
         }
-        continue;
+        return;
       }
       const who = `player ${tail(k.userId ?? order?.notes?.userId)}`;
       // paid, but something is missing: the plan itself, or what follows from it
@@ -68,9 +71,9 @@ export class PaymentsComparison implements OnModuleInit {
               if (after.booked && after.receipt) repaired++;
               else tell(missing, who);
             },
-            (e: Error) => tell('cannot_book', `${who}: ${e.message}`),
+            (e: Error) => tell('cannot_book', `${who}: ${reason(e)}`),
           );
-        continue;
+        return;
       }
       // money given back: whether the plan goes too is for a person to say
       if (p.status === 'refunded' && k.active) tell('given_back_but_plan_runs', who);
@@ -82,7 +85,13 @@ export class PaymentsComparison implements OnModuleInit {
           repaired++;
         }
       }
-    }
+    };
+    for (const p of payments)
+      await one(p).catch((e: Error) => {
+        // no answer at all: the whole look comes again. One odd payment doesn't keep us from looking at the others
+        if (e instanceof ServiceUnavailableException) throw e;
+        open.push(about(p, 'cannot_look', reason(e)));
+      });
     await this.webhook(open);
     return { checked: payments.length, repaired, open, also };
   }

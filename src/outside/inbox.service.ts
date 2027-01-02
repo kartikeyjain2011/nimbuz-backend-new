@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { MetricsService } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ms } from '../prisma/sql';
-import { within } from './within';
+import { reason, within } from './within';
 
 export type Sender = 'razorpay' | 'clerk';
 export type Letter = { id: string; source: Sender; event: string; payload: unknown; attempts: number; receivedAt: Date };
@@ -70,7 +70,7 @@ export class Inbox implements OnApplicationBootstrap, OnModuleDestroy {
     else if (!this.closing) {
       this.run = this.work().finally(() => {
         this.run = undefined;
-        if (this.again) void this.drain(); // asked for at the very last moment
+        if (this.again) return this.drain(); // asked for at the very last moment
       });
     }
     return this.run ?? Promise.resolve();
@@ -87,10 +87,11 @@ export class Inbox implements OnApplicationBootstrap, OnModuleDestroy {
     } while (this.again && !this.closing);
   }
 
+  /** The times in the table are rounded to milliseconds, so "now" is too: otherwise what came this very moment isn't due yet. */
   private take() {
     return this.prisma.$queryRaw<Letter[]>`
       UPDATE "WebhookEvent" SET "attempts" = "attempts" + 1, "nextAttemptAt" = clock_timestamp() + ${ms(LEASE_MS)}
-      WHERE "id" IN (SELECT "id" FROM "WebhookEvent" WHERE "handledAt" IS NULL AND "nextAttemptAt" <= clock_timestamp() AND "source" IN (${Prisma.join([...this.handlers.keys(), ''])}) ORDER BY "receivedAt" LIMIT 5 FOR UPDATE SKIP LOCKED)
+      WHERE "id" IN (SELECT "id" FROM "WebhookEvent" WHERE "handledAt" IS NULL AND "nextAttemptAt" <= clock_timestamp()::timestamptz(3) AND "source" IN (${Prisma.join([...this.handlers.keys(), ''])}) ORDER BY "receivedAt" LIMIT 5 FOR UPDATE SKIP LOCKED)
       RETURNING "id", "source", "event", "payload", "attempts", "receivedAt"`;
   }
 
@@ -101,10 +102,10 @@ export class Inbox implements OnApplicationBootstrap, OnModuleDestroy {
       this.metrics.messages.inc({ service: l.source, event: l.event, result: 'handled' });
       this.log.log(`${l.source} ${l.event}: ${result}`);
     } catch (e) {
-      const wait = AGAIN_MS[l.attempts - 1], why = (e as Error).message;
+      const wait = AGAIN_MS[l.attempts - 1], why = reason(e);
       // only if it is still this attempt's turn
       await this.prisma.$executeRaw`
-        UPDATE "WebhookEvent" SET "lastError" = ${why.slice(0, 500)}, "nextAttemptAt" = ${wait === undefined ? Prisma.sql`NULL` : Prisma.sql`clock_timestamp() + ${ms(wait)}`}
+        UPDATE "WebhookEvent" SET "lastError" = ${why}, "nextAttemptAt" = ${wait === undefined ? Prisma.sql`NULL` : Prisma.sql`clock_timestamp() + ${ms(wait)}`}
         WHERE "id" = ${l.id} AND "handledAt" IS NULL AND "attempts" = ${l.attempts}`.catch(() => {});
       this.metrics.messages.inc({ service: l.source, event: l.event, result: wait === undefined ? 'given_up' : 'failed' });
       this.log[wait === undefined ? 'error' : 'warn'](`${l.source} ${l.event} (${l.id}): attempt ${l.attempts} failed${wait === undefined ? ', given up: a person has to look' : `, again in ${wait / 1000} s`}: ${why}`);
