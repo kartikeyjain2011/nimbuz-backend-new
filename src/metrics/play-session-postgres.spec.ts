@@ -64,6 +64,21 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('numbers of the sessions
     expect([pcs['standard|free'], pcs['standard|offline'], pcs['standard|out'], pcs['performance|free'], pcs['performance|offline'], pcs['performance|out']]).toEqual([1, 1, 0, 0, 1, 1]);
   });
 
+  it('counts signs of tampering of the last half hour, and says so when there are none', async () => {
+    const note = (type: string, ago: string) => db.$executeRawUnsafe(`INSERT INTO "PlayEvent" ("id", "type", "at") VALUES (gen_random_uuid()::text, '${type}', now() - interval '${ago}')`);
+    const before = await read('nimbus_tampering');
+    expect([before['tamper.second_account|grave'], before['tamper.metric_gap|light']]).toEqual([0, 0]);
+    await note('tamper.second_account', '1 minute');
+    await note('tamper.second_account', '29 minutes');
+    await note('tamper.second_account', '31 minutes');
+    await note('tamper.metric_gap', '2 minutes');
+    await all.refresh();
+    const now = await read('nimbus_tampering');
+    expect([now['tamper.second_account|grave'], now['tamper.metric_gap|light'], now['tamper.machine_changed|grave']]).toEqual([before['tamper.second_account|grave'] + 2, 1, 0]);
+    // an ordinary event is not a sign
+    expect(Object.keys(now).some((k) => k.startsWith('session.'))).toBe(false);
+  });
+
   it('keeps the last numbers when the database is gone, and their age gives it away', async () => {
     const [at] = Object.values(await read('nimbus_numbers_read_timestamp_seconds'));
     expect(Date.now() / 1000 - at).toBeLessThan(30);

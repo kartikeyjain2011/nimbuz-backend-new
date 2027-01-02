@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Gauge, type Registry } from 'prom-client';
+import type { ActivityType } from '../activity/activity-log.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 type Row = Record<string, string | number | null>;
@@ -44,6 +45,23 @@ const PERIODS = ['hour', 'today', 'week'] as const;
 const SIZES = ['standard', 'performance'] as const;
 /** out: the team took it out of service (console), on purpose. offline: not free, and nobody wanted that */
 const PC_STATES = ['free', 'held', 'in_use', 'releasing', 'offline', 'out'] as const;
+/**
+ * Signs that somebody tampers. grave: one is enough for an alarm. light: happens on a good day too (an old tab, a stranger who calls the
+ * address of our webhooks, a PC that was busy), so only many of them mean something.
+ */
+export const SIGNS = {
+  'seat.broken': 'grave',
+  'tamper.program_refused': 'grave',
+  'tamper.machine_changed': 'grave',
+  'tamper.game_mismatch': 'grave',
+  'tamper.second_account': 'grave',
+  'tamper.bad_signature': 'light',
+  'tamper.bad_stream_pass': 'light',
+  'tamper.reused_stream_pass': 'light',
+  'tamper.clock_jump': 'light',
+  'tamper.metric_gap': 'light',
+} as const satisfies Partial<Record<ActivityType, 'grave' | 'light'>>;
+const LATELY = `now() - interval '30 minutes'`;
 const MIDNIGHT = `date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'`;
 
 /**
@@ -59,6 +77,7 @@ export class PlaySessionMetrics {
   private readonly numbers: Gauge[];
   private readonly waiting: Gauge;
   private readonly today: Gauge;
+  private readonly signs: Gauge;
   private readonly over: Gauge;
   private readonly start: Gauge;
   private readonly started: Gauge;
@@ -74,6 +93,7 @@ export class PlaySessionMetrics {
     this.numbers = SESSION_NUMBERS.map(([name, , help]) => new Gauge({ name, help, labelNames: SESSION, registers }));
     this.waiting = new Gauge({ name: 'nimbus_queue_wait_seconds', help: 'Players in line now: how long they have been waiting, or had waited when their turn came', labelNames: ['queue_id', 'region', 'plan', 'game', 'status'], registers });
     this.today = new Gauge({ name: 'nimbus_events_today', help: 'Entries in the activity log since midnight in India, by type (exact; nimbus_events_total is for rates)', labelNames: ['type'], registers });
+    this.signs = new Gauge({ name: 'nimbus_tampering', help: 'Signs that somebody tampers, written down in the last 30 minutes. weight=grave: one is enough; weight=light: only many mean something', labelNames: ['type', 'weight'], registers });
     this.over = new Gauge({ name: 'nimbus_sessions_over', help: "Sessions that ended in the last hour, today (since midnight in India) and in the last 7 days, by reason. fault=ours: the PC, the lock on it, the picture or the game failed. why: what the start of the game said", labelNames: ['reason', 'why', 'fault', 'period'], registers });
     this.start = new Gauge({ name: 'nimbus_play_start_seconds', help: 'Last 24 hours. step=picture: from the start of a session to the first picture; step=game: from there until the game runs, with the sign-in to the store in it. share=half: half of the players waited less, share=most: 9 of 10', labelNames: ['step', 'share'], registers });
     this.started = new Gauge({ name: 'nimbus_play_start_sessions', help: 'Last 24 hours: sessions that were started, that got a picture, and whose game ran', labelNames: ['step'], registers });
@@ -90,7 +110,7 @@ export class PlaySessionMetrics {
   }
 
   private async load() {
-    const [sessions, waiting, today, over, [start], pcs] = await Promise.all([
+    const [sessions, waiting, events, over, [start], pcs] = await Promise.all([
       this.prisma.$queryRawUnsafe<Row[]>(`
         SELECT s."id" AS session_id, s."gameSlug" AS game, s."regionId" AS region, COALESCE(s."vmName", '') AS vm,
           g."title", s."plan"::text, s."status"::text, COALESCE(s."launcher", g."launcher", '') AS launcher, COALESCE(s."endReason", '') AS end_reason,
@@ -114,7 +134,9 @@ export class PlaySessionMetrics {
       this.prisma.$queryRaw<Row[]>`
         SELECT "id" AS queue_id, "regionId" AS region, "plan"::text, "gameSlug" AS game, "status"::text, extract(epoch FROM COALESCE("readyAt", now()) - "createdAt")::float8 AS seconds
         FROM "QueueEntry" WHERE "status" IN ('waiting', 'ready') ORDER BY "createdAt" LIMIT 500`,
-      this.prisma.$queryRawUnsafe<{ type: string; n: number }[]>(`SELECT "type", count(*)::int AS n FROM "PlayEvent" WHERE "at" >= ${MIDNIGHT} GROUP BY "type"`),
+      this.prisma.$queryRawUnsafe<{ type: string; today: number; lately: number }[]>(`
+        SELECT "type", (count(*) FILTER (WHERE "at" >= ${MIDNIGHT}))::int AS today, (count(*) FILTER (WHERE "at" > ${LATELY}))::int AS lately
+        FROM "PlayEvent" WHERE "at" >= LEAST(${MIDNIGHT}, ${LATELY}) GROUP BY "type"`),
       this.prisma.$queryRawUnsafe<{ reason: string; why: string; hour: number; today: number; week: number }[]>(`
         SELECT COALESCE(s."endReason", '') AS reason, CASE WHEN s."endReason" = 'game_not_started' THEN COALESCE(l."reason", '') ELSE '' END AS why,
           (count(*) FILTER (WHERE s."endedAt" > now() - interval '1 hour'))::int AS hour, (count(*) FILTER (WHERE s."endedAt" >= ${MIDNIGHT}))::int AS today, count(*)::int AS week
@@ -127,14 +149,15 @@ export class PlaySessionMetrics {
       this.prisma.$queryRaw<{ size: string; state: string; n: number }[]>`SELECT "tier"::text AS size, CASE WHEN "status" = 'offline' AND "outSince" IS NOT NULL THEN 'out' ELSE "status"::text END AS state, count(*)::int AS n FROM "Rig" WHERE "provider" <> 'simulated' GROUP BY 1, 2`,
     ]);
 
-    for (const g of [this.info, this.waiting, this.today, this.over, this.start, this.started, this.pcs, ...this.numbers]) g.reset();
+    for (const g of [this.info, this.waiting, this.today, this.signs, this.over, this.start, this.started, this.pcs, ...this.numbers]) g.reset();
     const labels = (row: Row, names: readonly string[]) => Object.fromEntries(names.map((n) => [n, String(row[n] ?? '')])) as Labels;
     for (const s of sessions) {
       this.info.set(labels(s, [...SESSION, 'title', 'plan', 'status', 'launcher', 'resolution', 'codec', 'end_reason']), 1);
       SESSION_NUMBERS.forEach(([, column], i) => s[column] !== null && this.numbers[i].set(labels(s, SESSION), Number(s[column])));
     }
     for (const q of waiting) this.waiting.set(labels(q, ['queue_id', 'region', 'plan', 'game', 'status']), Number(q.seconds));
-    for (const t of today) this.today.set({ type: t.type }, t.n);
+    for (const e of events) if (e.today) this.today.set({ type: e.type }, e.today);
+    for (const [type, weight] of Object.entries(SIGNS)) this.signs.set({ type, weight }, events.find((e) => e.type === type)?.lately ?? 0);
     // what has to stay at zero is there as a zero: an alert on it can tell "none" from "no numbers"
     for (const reason of OUR_FAULT) for (const period of PERIODS) this.over.set({ reason, why: '', fault: 'ours', period }, 0);
     for (const o of over) {
