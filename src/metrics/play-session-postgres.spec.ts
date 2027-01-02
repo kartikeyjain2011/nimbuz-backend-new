@@ -37,6 +37,8 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('numbers of the sessions
     }
     for (const [name, tier, status] of [['pc-standard-1', 'standard', 'free'], ['pc-standard-2', 'standard', 'offline'], ['pc-performance-1', 'performance', 'offline']])
       await db.$executeRawUnsafe(`INSERT INTO "Rig" ("name", "regionId", "tier", "provider", "status", "updatedAt") VALUES ('${name}', 'mumbai', '${tier}', 'managed', '${status}', now())`);
+    // one that the team took out of service isn't one that nobody can get
+    await db.$executeRawUnsafe(`INSERT INTO "Rig" ("name", "regionId", "tier", "provider", "status", "outSince", "updatedAt") VALUES ('pc-performance-2', 'mumbai', 'performance', 'managed', 'free', now(), now())`);
     all = new PlaySessionMetrics(db as PrismaService, registry);
     await all.refresh();
   });
@@ -59,7 +61,7 @@ describe.skipIf(!process.env.TEST_LIBRARY_DATABASE_URL)('numbers of the sessions
 
   it('a size without a free PC is a zero, not a gap', async () => {
     const pcs = await read('nimbus_pcs');
-    expect([pcs['standard|free'], pcs['standard|offline'], pcs['performance|free'], pcs['performance|offline']]).toEqual([1, 1, 0, 1]);
+    expect([pcs['standard|free'], pcs['standard|offline'], pcs['standard|out'], pcs['performance|free'], pcs['performance|offline'], pcs['performance|out']]).toEqual([1, 1, 0, 0, 1, 1]);
   });
 
   it('keeps the last numbers when the database is gone, and their age gives it away', async () => {

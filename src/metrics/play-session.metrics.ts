@@ -42,7 +42,8 @@ export const OUR_FAULT = ['seat_broken', 'seat_silent', 'boot_failed', 'never_co
 const PLAYERS_DOING = ['no_sign_in', 'not_owned', 'second_closed', 'store_closed', 'signed_out', 'other_game'];
 const PERIODS = ['hour', 'today', 'week'] as const;
 const SIZES = ['standard', 'performance'] as const;
-const PC_STATES = ['free', 'held', 'in_use', 'releasing', 'offline'] as const;
+/** out: the team took it out of service (console), on purpose. offline: not free, and nobody wanted that */
+const PC_STATES = ['free', 'held', 'in_use', 'releasing', 'offline', 'out'] as const;
 const MIDNIGHT = `date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'`;
 
 /**
@@ -123,7 +124,7 @@ export class PlaySessionMetrics {
           percentile_cont(0.5) WITHIN GROUP (ORDER BY picture)::float8 AS picture_half, percentile_cont(0.9) WITHIN GROUP (ORDER BY picture)::float8 AS picture_most,
           percentile_cont(0.5) WITHIN GROUP (ORDER BY game)::float8 AS game_half, percentile_cont(0.9) WITHIN GROUP (ORDER BY game)::float8 AS game_most
         FROM (SELECT extract(epoch FROM "connectedAt" - "startedAt") AS picture, extract(epoch FROM "runningAt" - "connectedAt") AS game FROM "PlaySession" WHERE "startedAt" > now() - interval '24 hours') x`,
-      this.prisma.$queryRaw<{ size: string; state: string; n: number }[]>`SELECT "tier"::text AS size, "status"::text AS state, count(*)::int AS n FROM "Rig" WHERE "provider" <> 'simulated' GROUP BY 1, 2`,
+      this.prisma.$queryRaw<{ size: string; state: string; n: number }[]>`SELECT "tier"::text AS size, CASE WHEN "status" = 'offline' AND "outSince" IS NOT NULL THEN 'out' ELSE "status"::text END AS state, count(*)::int AS n FROM "Rig" WHERE "provider" <> 'simulated' GROUP BY 1, 2`,
     ]);
 
     for (const g of [this.info, this.waiting, this.today, this.over, this.start, this.started, this.pcs, ...this.numbers]) g.reset();
