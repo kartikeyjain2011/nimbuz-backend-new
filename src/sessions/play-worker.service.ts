@@ -180,10 +180,11 @@ export class PlayWorker implements OnApplicationBootstrap, OnModuleDestroy {
     );
   }
 
-  /** The 10-second numbers of a session are kept for SAMPLES_KEEP_DAYS; its summary stays. */
+  /** The 10-second numbers of a session are kept for SAMPLES_KEEP_DAYS; its summary stays. From where somebody played: ADDRESS_KEEP_DAYS. */
   private async forgetSamples() {
     const days = Number(this.config.get('SAMPLES_KEEP_DAYS') ?? 90);
     await this.prisma.$executeRaw`DELETE FROM "StreamSample" WHERE "at" < now() - ${days}::int * interval '1 day'`;
     await this.prisma.$executeRaw`DELETE FROM "HostSample" WHERE "at" < now() - ${days}::int * interval '1 day'`;
+    await this.prisma.$executeRaw`DELETE FROM "ClientAddress" WHERE "lastAt" < now() - ${Number(this.config.get('ADDRESS_KEEP_DAYS') ?? 180)}::int * interval '1 day'`;
   }
 }

@@ -16,6 +16,7 @@ import type { LaunchFacts } from './launch.rules';
 import { LaunchService, type RigClean } from './launch.service';
 import { RigsService, type ManagedPc } from './rigs.service';
 import { RigReportService, type RigReport } from './rig-report.service';
+import { PcLoadService } from './pc-load.service';
 import { StreamGatewayService } from './stream-gateway.service';
 import { StreamPassService } from './stream-pass.service';
 import { StreamTokenService } from './stream-token.service';
@@ -346,7 +347,7 @@ export class InfraController {
 @Global()
 @Module({
   controllers: [InfraController],
-  providers: [KubeService, VmPoolService, RigsService, StreamTokenService, InventoryService, InventoryPullerService, RigReportService, LaunchService, StreamPassService, StreamGatewayService],
+  providers: [KubeService, VmPoolService, RigsService, StreamTokenService, InventoryService, InventoryPullerService, RigReportService, LaunchService, StreamPassService, StreamGatewayService, PcLoadService],
   exports: [KubeService, VmPoolService, RigsService, StreamTokenService, LaunchService],
 })
 export class InfraModule {}

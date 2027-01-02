@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import { BeforeApplicationShutdown, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpAdapterHost } from '@nestjs/core';
+import { ClientAddresses, clientOf } from '../activity/client-addresses';
 import { PrismaService } from '../prisma/prisma.service';
 import { StreamPassService } from './stream-pass.service';
 
@@ -60,6 +61,7 @@ export class StreamGatewayService implements OnApplicationBootstrap, BeforeAppli
     private readonly passes: StreamPassService,
     private readonly prisma: PrismaService,
     config: ConfigService,
+    private readonly addresses: ClientAddresses,
   ) {
     this.origins = (config.get<string>('CORS_ORIGINS') ?? '').split(',').map((s) => s.trim());
   }
@@ -95,11 +97,13 @@ export class StreamGatewayService implements OnApplicationBootstrap, BeforeAppli
       if (!want || req.headers.upgrade?.toLowerCase() !== 'websocket') return refuse(404, 'Not Found');
       // a page of someone else must not use a player's pass
       if (req.headers.origin && !this.origins.includes(req.headers.origin)) return refuse(403, 'Forbidden');
-      const claims = await this.passes.check(want.token, String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',').pop()?.trim());
+      const from = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',').pop()?.trim();
+      const claims = await this.passes.check(want.token, from);
       if (!claims || claims.vm !== want.vm) return refuse(403, 'Forbidden');
       const rig = await this.prisma.rig.findUnique({ where: { name: want.vm }, select: { publicIp: true, sessionId: true, provider: true } });
       if (rig?.provider !== 'managed' || !rig.publicIp || rig.sessionId !== claims.sid) return refuse(404, 'Not Found');
       if (browser.destroyed) return;
+      void this.addresses.session('stream', claims.uid, claims.sid, clientOf(req, from));
       this.join(browser, head, rig.publicIp, requestForPc(req, rig.publicIp, want.token), want.vm, claims.sid, refuse);
     } catch (e) {
       this.log.error(`a player could not be let in: ${(e as Error).message}`);

@@ -3,10 +3,13 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PlanId, Prisma } from '@prisma/client';
 import { Type } from 'class-transformer';
 import { IsDateString, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { type AuthUser, CurrentUser } from '../auth/auth';
 import { AdminGuard } from '../common/admin.guard';
 import { activePlan, PLANS } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { monthWindow } from '../sessions/usage.service';
+import { ActivityLog } from './activity-log.service';
+import { liveNow } from './live';
 
 class RangeDto {
   /** a player's id or e-mail address */
@@ -32,11 +35,27 @@ const and = (parts: (Prisma.Sql | false | undefined | '')[]) => Prisma.join([Pri
 @UseGuards(AdminGuard)
 @Controller('infra/report')
 export class ReportController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: ActivityLog,
+  ) {}
 
-  /** One line per session: who, which game, waiting, start, end, time played, why it ended, hours left, picture, CPU and GPU. */
+  /** Everything that happens right now: who plays what on which PC, from where, how well it runs; PCs, signals, peak hours. */
+  @Get('live')
+  async live(@CurrentUser() { userId }: AuthUser) {
+    await this.seen(userId, 'live');
+    return liveNow(this.prisma);
+  }
+
+  /** Who of us looked at players' data, at most one line an hour for each. */
+  private seen(userId: string, reason: string) {
+    return this.events.recordAtMost(60, { type: 'admin.viewed', userId, reason, data: { report: reason }, sessionId: null, rigName: userId });
+  }
+
+  /** One line per session: who, which game, waiting, start, end, time played, why it ended, hours left, picture, CPU and GPU, PC, server, device, address. */
   @Get('sessions')
-  sessions(@Query() q: RangeDto) {
+  async sessions(@CurrentUser() { userId }: AuthUser, @Query() q: RangeDto) {
+    await this.seen(userId, 'sessions');
     return this.prisma.$queryRaw`
       SELECT * FROM "SessionReport"
       WHERE ${and([q.user && Prisma.sql`(${q.user} IN ("userId", "email"))`, q.from && Prisma.sql`"startedAt" >= ${new Date(q.from)}`, q.to && Prisma.sql`"startedAt" < ${new Date(q.to)}`])}
@@ -45,7 +64,8 @@ export class ReportController {
 
   /** One line per player: sign-up, logins, plan with its start and end, hours used and left this month, time played in total. */
   @Get('players')
-  async players(@Query() q: RangeDto) {
+  async players(@CurrentUser() { userId }: AuthUser, @Query() q: RangeDto) {
+    await this.seen(userId, 'players');
     const { start, end } = monthWindow();
     const rows = await this.prisma.$queryRaw<Player[]>`
       SELECT u."id", u."name", u."email", COALESCE((SELECT (e."data"->>'signedUpAt')::timestamptz FROM "PlayEvent" e WHERE e."sourceId" = 'user:' || u."id"), u."createdAt") AS "signedUpAt",
@@ -70,7 +90,8 @@ export class ReportController {
 
   /** The activity log, newest first. */
   @Get('events')
-  async events(@Query() q: EventsDto) {
+  async activity(@CurrentUser() { userId }: AuthUser, @Query() q: EventsDto) {
+    await this.seen(userId, 'events');
     const rows = await this.prisma.$queryRaw<{ seq: bigint }[]>`
       SELECT e."seq", e."at", e."type", e."userId", u."email", e."gameSlug", e."regionId", e."queueEntryId", e."sessionId", e."trialPassId", e."rigName", e."reason", e."data"
       FROM "PlayEvent" e LEFT JOIN "User" u ON u."id" = e."userId"

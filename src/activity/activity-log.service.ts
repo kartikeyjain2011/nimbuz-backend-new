@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { ensureTopic, kafkaClient, kafkaEnabled } from '../kafka/kafka.client';
 import { MetricsService } from '../metrics/metrics.service';
+import { attemptFrom, ClientAddresses, plainIp } from './client-addresses';
 import { PrismaService } from '../prisma/prisma.service';
 import { ms, type Tx } from '../prisma/sql';
 
@@ -64,7 +65,8 @@ export type ActivityType =
   | 'tamper.machine_changed'
   | 'tamper.game_mismatch'
   | 'tamper.clock_jump'
-  | 'tamper.metric_gap';
+  | 'tamper.metric_gap'
+  | 'admin.viewed';
 
 export type NewActivity = {
   type: ActivityType;
@@ -157,19 +159,28 @@ export class ActivityLog implements OnApplicationBootstrap, OnModuleDestroy {
 
   /** For what can go on for hours or be repeated by a stranger at will: written down at most once in `minutes`. */
   recordAtMost(minutes: number, event: NewActivity) {
+    return this.record([{ ...event, sourceId: this.onceIn(minutes, event) }]);
+  }
+
+  private onceIn(minutes: number, event: NewActivity) {
     const about = [event.type, event.reason, event.sessionId, event.rigName].join('|');
-    const sourceId = `${event.type}:${createHash('sha256').update(about).digest('hex').slice(0, 16)}:${minutes}m${Math.floor(Date.now() / (minutes * 60_000))}`;
-    return this.record([{ ...event, sourceId }]);
+    return `${event.type}:${createHash('sha256').update(about).digest('hex').slice(0, 16)}:${minutes}m${Math.floor(Date.now() / (minutes * 60_000))}`;
   }
 
   /**
    * A signature or stream pass that isn't genuine. Each one is counted (nimbus_tamper_attempts_total), one a minute of a
-   * kind is written down, and the sender's address is only in this process's own log.
+   * kind is written down. From which addresses it came is kept with it for the admins (ClientAddress), and nowhere else.
    */
   async suspicious(event: NewActivity, from: string | undefined) {
     this.metrics.tamper.inc({ type: event.type, reason: event.reason ?? '' });
-    const written = await this.recordAtMost(1, event).catch((e: Error) => (this.log.error(`${event.type}: ${e.message}`), 0));
-    if (written) this.log.warn(`${event.type}: ${event.reason} from ${from ?? 'unknown address'}`);
+    const sourceId = this.onceIn(1, event);
+    const ip = plainIp(from);
+    try {
+      if (await this.record([{ ...event, sourceId }])) this.log.warn(`${event.type}: ${event.reason}`);
+      if (ip) await attemptFrom(this.prisma, sourceId, ip);
+    } catch (e) {
+      this.log.error(`${event.type}: ${(e as Error).message}`);
+    }
   }
 
   /** Something was just written: hand it on now instead of at the next tick. */
@@ -410,5 +421,5 @@ function parse(value: string | undefined): { id: string; type: ActivityType } | 
 }
 
 @Global()
-@Module({ providers: [ActivityLog], exports: [ActivityLog] })
+@Module({ providers: [ActivityLog, ClientAddresses], exports: [ActivityLog, ClientAddresses] })
 export class ActivityModule {}

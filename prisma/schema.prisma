@@ -27,6 +27,7 @@ model User {
   subscription Subscription?
   library      LibraryItem[]
   sessions     PlaySession[]
+  addresses     ClientAddress[]
   queue        QueueEntry[]
   achievements UserAchievement[]
   devices      Device[]
@@ -751,6 +752,7 @@ model PlaySession {
   rig          Rig?
   stream       StreamSample[]
   host         HostSample[]
+  addresses    ClientAddress[]
   quality      SessionQuality?
   launch       GameLaunch?
 
@@ -799,6 +801,7 @@ model PlayEvent {
   attempts      Int       @default(0)
   nextAttemptAt DateTime  @default(now()) @db.Timestamptz(3)
   lastError     String?
+  addresses     ClientAddress[]
 
   @@index([seq], where: raw("\"publishedAt\" IS NULL OR \"handledAt\" IS NULL"), map: "PlayEvent_outbox")
   @@index([userId, seq])
@@ -895,6 +898,32 @@ model WorkerLease {
   name   String   @id
   holder String
   until  DateTime @db.Timestamptz(3)
+}
+
+/// From where somebody played (session: the page, stream: the picture) or tried something (tamper). Only for admins; removed
+/// with the account, and after ADDRESS_KEEP_DAYS. Never goes into PlayEvent, because that leaves for Kafka
+model ClientAddress {
+  id        String       @id @default(dbgenerated("gen_random_uuid()"))
+  via       String // session | stream | tamper
+  userId    String?
+  user      User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId String?
+  session   PlaySession? @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  eventId   String?
+  event     PlayEvent?   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  ip        String       @db.Inet
+  /// as Cloudflare sees it; T1 = the Tor network
+  country   String?
+  userAgent String?
+  firstAt   DateTime     @default(now()) @db.Timestamptz(3)
+  lastAt    DateTime     @default(now()) @db.Timestamptz(3)
+  times     Int          @default(1)
+
+  @@unique([sessionId, via, ip])
+  @@unique([eventId, ip])
+  @@index([userId, lastAt])
+  @@index([ip])
+  @@index([lastAt])
 }
 
 model Device {

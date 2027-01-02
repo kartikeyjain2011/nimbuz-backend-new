@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { Allow, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import type { Request } from 'express';
+import { ClientAddresses, clientOf } from '../activity/client-addresses';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { LaunchService } from '../infra/launch.service';
 import { StatsModule } from '../stats/stats.module';
@@ -82,6 +83,7 @@ export class SessionsController {
     private readonly usageService: UsageService,
     private readonly launches: LaunchService,
     private readonly links: LinkService,
+    private readonly addresses: ClientAddresses,
   ) {}
 
   @Public()
@@ -116,8 +118,10 @@ export class SessionsController {
 
   /** Your turn: start the session. Calling it again returns the same one. */
   @Post('sessions')
-  start(@CurrentUser() { userId }: AuthUser, @Body() dto: StartSessionDto) {
-    return this.sessions.start(userId, dto.queueId, dto);
+  async start(@CurrentUser() { userId }: AuthUser, @Body() dto: StartSessionDto, @Req() req: Request) {
+    const session = await this.sessions.start(userId, dto.queueId, dto);
+    void this.addresses.session('session', userId, session.id, clientOf(req, req.ip));
+    return session;
   }
 
   /** The player's page calls this every 10 s. Without it the session ends after a few minutes. */

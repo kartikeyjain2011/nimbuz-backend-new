@@ -174,7 +174,7 @@ export class TrafficService implements OnApplicationBootstrap, OnModuleDestroy {
         WHERE "environment" = ${this.environment} AND "unit" = 'month' AND "dimension" <> 'all' AND "end" > ${from} GROUP BY 1, 2 HAVING max("players") >= ${ENOUGH_PLAYERS} ORDER BY 1, 3 DESC`,
     ]);
     const observed = state ? Math.floor((+now - Math.max(+state.firstHour, +from)) / DAY) : 0, since = state ? Math.floor((+now - +state.firstHour) / DAY) : 0;
-    const peak = (what: string) => { const p = top.find((t) => t.what === what); return { most: p?.n ?? 0, at: p ? p.at.toISOString() : null, india: p ? india(p.at) : null }; };
+    const peak = (what: string) => { const p = top.find((t) => t.what === what); return { most: p?.n ?? 0, at: p?.at?.toISOString() ?? null, india: p?.at ? india(p.at) : null }; };
     const [week, before] = [recent.slice(0, 7), recent.slice(7, 14)];
     const change = (a: number, b: number) => (b > 0 ? Math.round(((a - b) / b) * 1000) / 10 : null);
     const hours = (rows: typeof recent) => Math.round(rows.reduce((n, d) => n + d.playedSeconds, 0) / 360) / 10;

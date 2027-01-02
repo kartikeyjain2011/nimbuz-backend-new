@@ -43,9 +43,10 @@ describe('the door to the PCs', () => {
     }
     const api = createServer((_q, r) => r.end('api'));
     const rig = o.rig === undefined ? { publicIp: '127.0.0.1', sessionId: 's', provider: 'managed' } : o.rig;
-    const gateway = new StreamGatewayService({ httpAdapter: { getHttpServer: () => api } } as never, { check: async () => (o.good === false ? null : PASS) } as never, { rig: { findUnique: async () => rig }, playSession: { findMany: async () => (o.ended?.() ? [{ id: 's', endReason: o.ended() }] : []) } } as never, { get: () => 'https://play.test' } as never);
+    const seen: unknown[][] = [];
+    const gateway = new StreamGatewayService({ httpAdapter: { getHttpServer: () => api } } as never, { check: async () => (o.good === false ? null : PASS) } as never, { rig: { findUnique: async () => rig }, playSession: { findMany: async () => (o.ended?.() ? [{ id: 's', endReason: o.ended() }] : []) } } as never, { get: () => 'https://play.test' } as never, { session: async (...who: unknown[]) => void seen.push(who) } as never);
     gateway.onApplicationBootstrap();
-    return { port: await listen(api), gateway, asked: () => asked };
+    return { seen, port: await listen(api), gateway, asked: () => asked };
   }
   const talk = (port: number, vm = 'pc-1', headers: Record<string, string> = { origin: 'https://play.test' }) =>
     new Promise<string[]>((ok) => {
@@ -60,6 +61,8 @@ describe('the door to the PCs', () => {
     const d = await door();
     expect(await talk(d.port)).toEqual(['hello', 'ping']);
     expect(d.asked()).toBe('/ws?token=t');
+    // from where the picture goes, for the admins; nothing waits for it
+    expect(d.seen).toEqual([['stream', PASS.uid, PASS.sid, expect.objectContaining({ ip: '127.0.0.1' })]]);
   });
 
   it('refuses everyone else', async () => {
