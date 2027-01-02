@@ -218,6 +218,8 @@ export async function changedHours(tx: Tx, since: Date, now: Date): Promise<Date
     WITH touched AS (
       SELECT "createdAt" AS f, "endedAt" AS t FROM "QueueEntry" WHERE "endedAt" >= ${since}
       UNION ALL SELECT "startedAt", "endedAt" FROM "PlaySession" WHERE "endedAt" >= ${since}
+      -- somebody we only heard of now belongs to the hour they signed up in
+      UNION ALL SELECT u."createdAt", u."createdAt" FROM "PlayEvent" e JOIN "User" u ON u."id" = e."userId" WHERE e."type" = 'user.created' AND e."at" >= ${since} AND u."createdAt" >= (SELECT min("firstHour") FROM "TrafficState")
       UNION ALL SELECT ${since}::timestamptz, ${now}::timestamptz)
     SELECT DISTINCT h FROM touched, LATERAL generate_series(date_trunc('hour', f, ${ZONE}), LEAST(t, ${now}), interval '1 hour') AS h ORDER BY h`;
   return rows.map((r) => r.h);

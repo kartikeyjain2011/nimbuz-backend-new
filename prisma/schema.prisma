@@ -263,12 +263,46 @@ model InventoryReport {
   @@index([volumeId, receivedAt])
 }
 
-/// Every Razorpay webhook we receive, for idempotency and auditing.
+/// Every message another service sent us, signature checked. Stored before it is answered and worked off after that
+/// (src/outside/inbox.service.ts). The id makes one that arrives twice count once.
 model WebhookEvent {
-  id         String   @id // x-razorpay-event-id
-  event      String
-  payload    Json
-  receivedAt DateTime @default(now()) @db.Timestamptz(3)
+  id            String    @id // razorpay: x-razorpay-event-id, clerk: clerk:<svix-id>
+  /// razorpay | clerk
+  source        String    @default("razorpay")
+  event         String
+  /// ids and states only, no mail addresses, names or card details: what it is about is asked again at the other side
+  payload       Json
+  receivedAt    DateTime  @default(now()) @db.Timestamptz(3)
+  handledAt     DateTime? @db.Timestamptz(3)
+  /// what came of it, in a few words
+  result        String?
+  attempts      Int       @default(0)
+  /// empty while handledAt is empty too = given up, a person has to look
+  nextAttemptAt DateTime? @default(now()) @db.Timestamptz(3)
+  lastError     String?
+
+  @@index([nextAttemptAt], where: raw("(\"handledAt\" IS NULL)"), map: "WebhookEvent_open")
+  @@index([source, receivedAt])
+}
+
+/// One row per service outside: when we last compared our books with theirs (razorpay, clerk) or could sign in (mail),
+/// and what was different. Read by /metrics.
+model ServiceCheck {
+  service   String    @id
+  /// the first look. What is older than this is only told, never booked by itself
+  since     DateTime  @default(now()) @db.Timestamptz(3)
+  startedAt DateTime? @db.Timestamptz(3)
+  /// the last one that went through to the end
+  okAt      DateTime? @db.Timestamptz(3)
+  /// how many were compared the last time
+  checked   Int       @default(0)
+  /// put right by itself, ever
+  repaired  Int       @default(0)
+  /// differences that are still there: a person has to decide
+  open      Int       @default(0)
+  /// how many of each kind, and a few examples without names or addresses
+  detail    Json      @default("{}")
+  lastError String?
 }
 
 // ─── Catalog ─────────────────────────────────────────────────────────────────

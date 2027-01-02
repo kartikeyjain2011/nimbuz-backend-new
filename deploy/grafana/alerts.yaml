@@ -50,8 +50,29 @@ groups:
         annotations:
           summary: Unusually many failed Razorpay payments in the last 30 minutes
 
-      - alert: NimbusWebhookErrors
-        expr: sum(increase(nimbus_razorpay_webhooks_total{result="error"}[15m])) > 3
+      - alert: NimbusServiceMessagesGivenUp
+        expr: max by (service) (nimbus_service_messages_failed) > 0
         labels: { severity: critical }
         annotations:
-          summary: Razorpay webhooks are failing — subscriptions may not update
+          summary: A message from {{ $labels.service }} (or a mail) failed every attempt — a person has to look ("WebhookEvent"/"MailLog", lastError)
+
+      - alert: NimbusServiceMessagesWaiting
+        expr: max by (service) (nimbus_service_messages_oldest_seconds) > 1800
+        labels: { severity: warning }
+        annotations:
+          summary: Messages from {{ $labels.service }} (or mails) have been waiting for more than half an hour
+
+      # three turns: razorpay every 10 min, clerk every 30 min, mail every 5 min
+      - alert: NimbusServiceNotCompared
+        expr: (time() - max by (service) (nimbus_service_check_ok_timestamp_seconds) > 5400) or (max by (service) (nimbus_service_check_ok) == 0)
+        for: 20m
+        labels: { severity: critical }
+        annotations:
+          summary: Our books haven't been compared with {{ $labels.service }} for 90 minutes (mail — the mail server doesn't let us in)
+
+      - alert: NimbusServiceDifference
+        expr: max by (service, kind) (nimbus_service_check_open_kind) > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} and our books differ: {{ $labels.kind }}. A person has to decide (table ServiceCheck, detail)"

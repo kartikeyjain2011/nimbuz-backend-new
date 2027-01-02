@@ -1,12 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PlanId } from '@prisma/client';
+import { PlanId, type WaitlistEntry } from '@prisma/client';
 import { current, PLANS, price } from '../common/plans';
 import { inr, layout, MailService } from '../mail/mail.service';
+import { within } from '../outside/within';
 import { PrismaService } from '../prisma/prisma.service';
 import { RazorpayService, type RzSubscription } from '../subscriptions/razorpay.service';
 import { ClerkService } from '../auth/auth';
 import { MetricsService } from '../metrics/metrics.service';
+import { waitlistMark } from '../users/marks';
 import { UsersService } from '../users/users.service';
 
 const fmtDate = (d: Date) => d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' });
@@ -35,11 +37,9 @@ export class WaitlistService {
     return { entry, reserved };
   }
 
-  /** Copy the spot onto the Clerk user so the website can gate access without calling the API. */
-  private async mirror(userId: string, entry: { position: number; status: string; approvedAt?: Date | null }) {
-    await this.clerk.client.users
-      .updateUserMetadata(userId, { publicMetadata: { waitlist: { position: entry.position, status: entry.status, approvedAt: entry.approvedAt ? Math.floor(entry.approvedAt.getTime() / 1000) : undefined } } })
-      .catch((e) => this.log.warn(`Clerk waitlist mirror failed: ${(e as Error).message}`));
+  /** Copy the spot onto the Clerk user so the website can gate access without calling the API. If Clerk doesn't answer, ClerkMessages.compare makes up for it. */
+  private async mirror(userId: string, entry: WaitlistEntry) {
+    await within(8_000, this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { waitlist: waitlistMark(entry) } }), 'no answer from Clerk').catch((e) => this.log.warn(`Clerk waitlist mirror failed: ${(e as Error).message}`));
   }
 
   list(status?: string) {
@@ -54,31 +54,36 @@ export class WaitlistService {
       : await this.prisma.waitlistEntry.findMany({ where: { status: 'reserved' }, orderBy: { position: 'asc' }, take: opts.next });
     const approved: number[] = [];
     for (const t of targets) {
-      const r = await this.prisma.waitlistEntry.updateMany({ where: { id: t.id, status: 'reserved' }, data: { status: 'approved', approvedAt: new Date() } });
-      if (!r.count) continue;
-      const entry = await this.prisma.waitlistEntry.findUniqueOrThrow({ where: { id: t.id }, include: { user: true } });
+      const entry = await this.prisma.$transaction(async (tx) => {
+        const r = await tx.waitlistEntry.updateMany({ where: { id: t.id, status: 'reserved' }, data: { status: 'approved', approvedAt: new Date() } });
+        if (!r.count) return null;
+        const entry = await tx.waitlistEntry.findUniqueOrThrow({ where: { id: t.id }, include: { user: true } });
+        const email = entry.user.email ?? entry.email;
+        if (email) {
+          const name = entry.user.name?.split(' ')[0] ?? 'there';
+          await this.mail.put(tx, `waitlist-approved:${entry.id}`, {
+            to: email,
+            subject: `You're in! Your Nimbus ${PLANS[entry.plan].name} rig is ready`,
+            html: layout(
+              "You're in 🎮",
+              [
+                ['Waitlist spot', `#${entry.position}`],
+                ['Plan', PLANS[entry.plan].name],
+              ],
+              `Hi ${name}, the wait is over — your Nimbus access is live. Sign in and start streaming your games.`,
+              { label: 'Start streaming', href: `${this.site}/dashboard` },
+            ),
+            text: `Hi ${name}, your Nimbus access is live (spot #${entry.position}). ${this.site}/dashboard`,
+          });
+        }
+        return entry;
+      });
+      if (!entry) continue;
       await this.mirror(entry.userId, entry);
       this.metrics.waitlist.inc({ event: 'approved' });
       approved.push(entry.position);
-      const email = entry.user.email ?? entry.email;
-      if (email) {
-        const name = entry.user.name?.split(' ')[0] ?? 'there';
-        await this.mail.sendOnce(`waitlist-approved:${entry.id}`, {
-          to: email,
-          subject: `You're in! Your Nimbus ${PLANS[entry.plan].name} rig is ready`,
-          html: layout(
-            "You're in 🎮",
-            [
-              ['Waitlist spot', `#${entry.position}`],
-              ['Plan', PLANS[entry.plan].name],
-            ],
-            `Hi ${name}, the wait is over — your Nimbus access is live. Sign in and start streaming your games.`,
-            { label: 'Start streaming', href: `${this.site}/dashboard` },
-          ),
-          text: `Hi ${name}, your Nimbus access is live (spot #${entry.position}). ${this.site}/dashboard`,
-        });
-      }
     }
+    void this.mail.drain();
     this.log.log(`Approved waitlist spots: ${approved.join(', ') || 'none'}`);
     return { approved: approved.length, positions: approved };
   }
@@ -111,16 +116,15 @@ export class WaitlistService {
     const amount = paymentId ? (payment?.amount ?? price(current(plan), remote.notes?.founding === '1').total * 100) : null;
     const data = { email: user.email, plan, months, status: 'reserved' as const, razorpaySubscriptionId: remote.id, paymentId: paymentId ?? null, amount, failReason: null };
 
-    // conditional on "not reserved yet" so the browser verify and the webhook can't both send the mails
-    const entry = existing
-      ? await this.prisma.waitlistEntry.updateMany({ where: { userId, status: 'failed' }, data }).then(async (r) => (r.count ? this.prisma.waitlistEntry.findUniqueOrThrow({ where: { userId } }) : null))
-      : await this.prisma.waitlistEntry.create({ data: { userId, ...data } }).catch(() => null);
-    if (!entry) return this.prisma.waitlistEntry.findUniqueOrThrow({ where: { userId } });
-
-    this.metrics.waitlist.inc({ event: 'reserved' });
-    await this.mirror(userId, entry);
-    this.log.log(`Waitlist #${entry.position} reserved for ${userId} (${plan}, ${cycle(months)})`);
-    if (user.email) {
+    // conditional on "not reserved yet" so the browser verify and the webhook can't both send the mails; the spot and its
+    // mails are saved together
+    const entry = await this.prisma.$transaction(async (tx) => {
+      const count = existing
+        ? (await tx.waitlistEntry.updateMany({ where: { userId, status: 'failed' }, data })).count
+        : (await tx.waitlistEntry.createMany({ data: [{ userId, ...data }], skipDuplicates: true })).count;
+      if (!count) return null;
+      const entry = await tx.waitlistEntry.findUniqueOrThrow({ where: { userId } });
+      if (!user.email) return entry;
       const name = user.name?.split(' ')[0] ?? 'there';
       const paidAt = payment?.created_at ? new Date(payment.created_at * 1000) : new Date();
       const rows: [string, string][] = [
@@ -134,14 +138,14 @@ export class WaitlistService {
       // receipt only for a new charge — reserving with an existing plan (claim) costs nothing.
       // Same key as the plan-purchase receipt, so a waitlist purchase gets one receipt, not two.
       if (paymentId) {
-        await this.mail.sendOnce(`receipt:${paymentId}`, {
+        await this.mail.put(tx, `receipt:${paymentId}`, {
           to: user.email,
           subject: `Payment received — ${amount != null ? inr(amount) : PLANS[plan].name} for Nimbus ${PLANS[plan].name}`,
           html: layout('Payment received', rows, `Hi ${name}, thanks for your payment. Here's your receipt for the Nimbus waitlist reservation.`),
           text: `Hi ${name}, we received your payment.\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}`,
         });
       }
-      await this.mail.sendOnce(`waitlist-reserved:${entry.id}`, {
+      await this.mail.put(tx, `waitlist-reserved:${entry.id}`, {
         to: user.email,
         subject: `You're on the Nimbus waitlist — spot #${entry.position}`,
         html: layout(
@@ -156,7 +160,14 @@ export class WaitlistService {
         ),
         text: `Hi ${name}, your Nimbus waitlist spot #${entry.position} is confirmed (${PLANS[plan].name} plan). ${this.site}/waitlist`,
       });
-    }
+      return entry;
+    });
+    if (!entry) return this.prisma.waitlistEntry.findUniqueOrThrow({ where: { userId } });
+    void this.mail.drain();
+
+    this.metrics.waitlist.inc({ event: 'reserved' });
+    await this.mirror(userId, entry);
+    this.log.log(`Waitlist #${entry.position} reserved for ${userId} (${plan}, ${cycle(months)})`);
     return entry;
   }
 

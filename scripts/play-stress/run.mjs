@@ -56,6 +56,7 @@ async function api(port) {
     // The API also reads the .env in this folder. None of it may reach this run: no real machine, no Kafka or Redis unless
     // it was asked for, and never the consumer groups or Redis names of an API that is in use.
     FIXED_RIG: '', SESSION_ENV_PUSH: '', K8S_API_URL: '', K8S_TOKEN: '', KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? '', UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL ?? '',
+    SERVICE_CHECKS: 'false', // no comparing with Razorpay and Clerk: here they are made up
     KAFKA_GROUP_ID: GROUPS.mail, KAFKA_ACTIVITY_GROUP_ID: GROUPS.play, REDIS_KEY_PREFIX: `stress-${RUN}:`,
   };
   const p = spawn(process.execPath, ['--import', path(HERE, 'clerk-stub.mjs'), 'dist/main.js'], { cwd: ROOT, env, stdio: ['ignore', log, log] });

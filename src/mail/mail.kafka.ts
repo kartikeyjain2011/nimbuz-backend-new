@@ -25,10 +25,21 @@ export class MailKafka {
     return this.config.get<string>('KAFKA_MAIL_TOPIC') ?? 'nimbus.mail';
   }
 
+  /** Throws when Kafka can't be reached; nothing is left half open then, so it can be called again. */
   async start(handle: (key: string) => Promise<void>) {
+    try {
+      await this.join(handle);
+    } catch (e) {
+      await this.stop();
+      throw e;
+    }
+  }
+
+  private async join(handle: (key: string) => Promise<void>) {
     const kafka = kafkaClient(this.config);
     if (await ensureTopic(kafka, this.topic, 3, this.config)) this.log.log(`created Kafka topic ${this.topic}`);
-    this.producer = kafka.producer({ kafkaJS: { idempotent: true, acks: -1 } });
+    // without an end given, a mail would hang for five minutes when Kafka is gone. After this it goes out directly
+    this.producer = kafka.producer({ kafkaJS: { idempotent: true, acks: -1 }, 'message.timeout.ms': 10_000 });
     await this.producer.connect();
     this.consumer = kafka.consumer({ kafkaJS: { groupId: this.config.get<string>('KAFKA_GROUP_ID') ?? 'nimbus-mail', fromBeginning: false } });
     await this.consumer.connect();

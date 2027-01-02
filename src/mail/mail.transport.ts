@@ -1,16 +1,22 @@
 import { EmailDPClient } from 'oci-emaildataplane';
 import { SubmitRawEmailRequest } from 'oci-emaildataplane/lib/request';
-import { createTransport, type Transporter } from 'nodemailer';
+import { createTransport, type SendMailOptions, type Transporter } from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
+import type SmtpOptionsOf from 'nodemailer/lib/smtp-transport';
 import { ociAuth, ociRegion } from '../oci/oci-auth';
+
+// what the type package doesn't know yet: `signal` on a mail, `socketCloseTimeout` on the connection
+type SmtpOptions = SmtpOptionsOf.Options;
 
 export type MailAttachment = { filename: string; content: Buffer; contentType: string };
 export type OutgoingMail = { to: string; subject: string; html: string; text: string; messageId: string; attachments?: MailAttachment[] };
 
 export interface MailTransport {
   readonly name: string;
-  send(mail: OutgoingMail): Promise<void>;
-  close?(): void;
+  /** Rejects when the server didn't take the mail. `cut` ends the attempt at once, also in the middle of it. */
+  send(mail: OutgoingMail, cut?: AbortSignal): Promise<void>;
+  /** Are we let in? Sends nothing. */
+  check?(): Promise<void>;
 }
 
 /** "Nimbus <info@playnimbuz.com>" → { name, email } */
@@ -19,7 +25,10 @@ export const parseFrom = (from: string) => {
   return m ? { name: m[1].trim() || undefined, email: m[2].trim() } : { name: undefined, email: from.trim() };
 };
 
-/** OCI Email Delivery over SMTP (SMTP credential of an IAM user). */
+/**
+ * OCI Email Delivery over SMTP (SMTP credential of an IAM user). A connection of its own for every mail: one that hangs can
+ * be cut without touching the others, and a mail that was cut off was not accepted, so trying again doesn't double it.
+ */
 export class SmtpTransport implements MailTransport {
   readonly name = 'smtp';
   private readonly t: Transporter;
@@ -31,15 +40,16 @@ export class SmtpTransport implements MailTransport {
       host: opts.host,
       port: opts.port,
       secure: opts.port === 465,
-      requireTLS: true,
+      requireTLS: opts.port !== 465,
       auth: { user: opts.user, pass: opts.pass },
-      pool: true,
-      maxConnections: 3,
       connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
       socketTimeout: 20_000,
-    });
+      // hang up, don't wait for a goodbye from a server that doesn't talk
+      socketCloseTimeout: 0,
+    } as SmtpOptions);
   }
-  async send(m: OutgoingMail) {
+  async send(m: OutgoingMail, cut?: AbortSignal) {
     await this.t.sendMail({
       from: this.from,
       to: m.to,
@@ -49,10 +59,11 @@ export class SmtpTransport implements MailTransport {
       messageId: `<${m.messageId}>`,
       replyTo: process.env.MAIL_REPLY_TO || undefined,
       attachments: m.attachments,
-    });
+      signal: cut,
+    } as SendMailOptions);
   }
-  close() {
-    this.t.close();
+  async check() {
+    await this.t.verify();
   }
 }
 

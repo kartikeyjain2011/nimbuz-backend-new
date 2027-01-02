@@ -19,6 +19,7 @@ import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from 'prom
 import { Public } from '../auth/auth';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlaySessionMetrics } from './play-session.metrics';
+import { ServicesMetrics } from './services.metrics';
 
 /** Prometheus metrics, scraped by Grafana Alloy (deploy/grafana) and shipped to Grafana Cloud. */
 @Injectable()
@@ -37,7 +38,7 @@ export class MetricsService {
   readonly mailOutboxDead = new Gauge({ name: 'nimbus_mail_outbox_dead', help: 'Emails that failed every retry', registers: [this.registry] });
 
   readonly payments = new Counter({ name: 'nimbus_payments_total', help: 'Razorpay payment outcomes', labelNames: ['outcome', 'plan'], registers: [this.registry] });
-  readonly webhooks = new Counter({ name: 'nimbus_razorpay_webhooks_total', help: 'Razorpay webhooks received', labelNames: ['event', 'result'], registers: [this.registry] });
+  readonly messages = new Counter({ name: 'nimbus_service_messages_total', help: 'Messages from other services (razorpay, clerk): received, again (it was here before), handled, failed (tried again later), given_up', labelNames: ['service', 'event', 'result'], registers: [this.registry] });
   readonly waitlist = new Counter({ name: 'nimbus_waitlist_events_total', help: 'Waitlist reservations / failures / approvals', labelNames: ['event'], registers: [this.registry] });
   readonly turnstile = new Counter({ name: 'nimbus_turnstile_checks_total', help: 'Cloudflare Turnstile verifications', labelNames: ['result'], registers: [this.registry] });
 
@@ -90,6 +91,7 @@ class MetricsController {
     private readonly metrics: MetricsService,
     private readonly config: ConfigService,
     private readonly play: PlaySessionMetrics,
+    private readonly services: ServicesMetrics,
   ) {}
 
   @Public()
@@ -102,7 +104,7 @@ class MetricsController {
       const want = Buffer.from(token);
       if (given.length !== want.length || !timingSafeEqual(given, want)) throw new UnauthorizedException();
     }
-    await this.play.refresh();
+    await Promise.all([this.play.refresh(), this.services.refresh()]);
     res.setHeader('Content-Type', this.metrics.registry.contentType);
     res.send(await this.metrics.registry.metrics());
   }
@@ -114,6 +116,7 @@ class MetricsController {
   providers: [
     MetricsService,
     { provide: PlaySessionMetrics, useFactory: (prisma: PrismaService, metrics: MetricsService) => new PlaySessionMetrics(prisma, metrics.registry), inject: [PrismaService, MetricsService] },
+    { provide: ServicesMetrics, useFactory: (prisma: PrismaService, metrics: MetricsService) => new ServicesMetrics(prisma, metrics.registry), inject: [PrismaService, MetricsService] },
   ],
   exports: [MetricsService],
 })

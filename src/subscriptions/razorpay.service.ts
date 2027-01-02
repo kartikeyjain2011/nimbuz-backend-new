@@ -19,7 +19,19 @@ export type RzSubscription = {
 };
 
 export type RzOrder = { id: string; amount: number; amount_paid: number; currency: string; status: 'created' | 'attempted' | 'paid'; receipt?: string; notes?: Record<string, string>; created_at?: number };
-export type RzPayment = { id: string; order_id?: string; amount: number; currency: string; status: 'created' | 'authorized' | 'captured' | 'refunded' | 'failed'; method?: string; created_at?: number; error_description?: string; notes?: Record<string, string> };
+export type RzPayment = { id: string; order_id?: string | null; invoice_id?: string | null; amount: number; currency: string; status: 'created' | 'authorized' | 'captured' | 'refunded' | 'failed'; method?: string; created_at?: number; error_description?: string; notes?: Record<string, string> };
+/** What we keep of a message: what it is about and the states it named. */
+export type RzMessage = Partial<Record<'payment' | 'order' | 'subscription', { id: string; order_id?: string; status?: string; amount?: number; created_at?: number }>>;
+/** The events we can do something with. The webhook at Razorpay has exactly these switched on. */
+export const RZ_EVENTS = ['order.paid', 'payment.captured', 'payment.failed', 'subscription.activated', 'subscription.charged', 'subscription.pending', 'subscription.halted', 'subscription.cancelled', 'subscription.completed', 'subscription.updated'] as const;
+
+/** A message without names, addresses, phone numbers and card details: those stay at Razorpay. */
+export function leanMessage(payload: Record<string, { entity?: Record<string, unknown> }> | undefined): RzMessage {
+  const keep = ['id', 'order_id', 'status', 'amount', 'created_at'];
+  return Object.fromEntries((['payment', 'order', 'subscription'] as const).flatMap((k) => (payload?.[k]?.entity?.id ? [[k, Object.fromEntries(keep.filter((f) => payload[k].entity![f] != null).map((f) => [f, payload[k].entity![f]]))]] : [])));
+}
+
+export type RzWebhook = { id: string; url: string; active: boolean; events: Record<string, boolean> | string[] };
 
 const safeEqual = (a: string, b: string) => {
   const x = Buffer.from(a);
@@ -30,6 +42,13 @@ const safeEqual = (a: string, b: string) => {
 /** What customers read. Razorpay's own words ("Authentication failed") are about us, not about them; they go to the log. */
 const UNAVAILABLE = { code: 'PAYMENTS_UNAVAILABLE', message: "Payments aren't available right now. Please try again later." };
 const REFUSED = { code: 'PAYMENT_REFUSED', message: "This payment couldn't be processed. Please try again, or contact support." };
+
+/** Razorpay has never heard of this id. */
+export class NotAtRazorpay extends BadGatewayException {
+  constructor() {
+    super(REFUSED);
+  }
+}
 
 @Injectable()
 export class RazorpayService {
@@ -53,6 +72,7 @@ export class RazorpayService {
     const json = (await res.json().catch(() => ({}))) as { error?: { code?: string; description?: string; field?: string } };
     if (res.ok) return json as T;
     const { code, description, field } = json.error ?? {};
+    if (res.status === 404 || (res.status === 400 && /id provided does not exist/i.test(description ?? ''))) throw new NotAtRazorpay();
     this.log.error(`${method} ${path}: Razorpay answered ${res.status} ${code ?? ''} ${description ?? ''}${field ? ` (${field})` : ''}${res.status === 401 ? ' — check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET' : ''}`);
     // our keys, too many requests, or trouble at their end: nothing the customer can do about it
     if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) throw new ServiceUnavailableException(UNAVAILABLE);
@@ -99,14 +119,14 @@ export class RazorpayService {
     });
   }
 
-  fetch = (id: string) => this.rz<RzSubscription>(`/subscriptions/${id}`);
+  fetch = (id: string) => this.rz<RzSubscription>(`/subscriptions/${encodeURIComponent(id)}`);
   /** email / contact are what the buyer entered in Razorpay Checkout. */
-  payment = (id: string) => this.rz<{ id: string; amount: number; currency: string; status: string; method?: string; created_at?: number; email?: string; contact?: string }>(`/payments/${id}`);
+  payment = (id: string) => this.rz<RzPayment & { email?: string; contact?: string }>(`/payments/${encodeURIComponent(id)}`);
   cancel = (id: string, atCycleEnd: boolean) => this.rz<RzSubscription>(`/subscriptions/${id}/cancel`, 'POST', { cancel_at_cycle_end: atCycleEnd ? 1 : 0 });
 
   /** Switch the plan / price from the next renewal (downgrades, and founding → regular price after year one). */
   async changePlan(id: string, plan: ActivePlanId, founding = false) {
-    return this.rz<RzSubscription>(`/subscriptions/${id}`, 'PATCH', { plan_id: await this.planId(plan, founding), schedule_change_at: 'cycle_end', customer_notify: 1 });
+    return this.rz<RzSubscription>(`/subscriptions/${encodeURIComponent(id)}`, 'PATCH', { plan_id: await this.planId(plan, founding), schedule_change_at: 'cycle_end', customer_notify: 1 });
   }
 
   verifyCheckout(paymentId: string, subscriptionId: string, signature: string) {
@@ -121,8 +141,20 @@ export class RazorpayService {
     return this.rz<RzOrder>('/orders', 'POST', { amount: Math.round(amountRupees * 100), currency: 'INR', receipt: receipt.slice(0, 40), payment_capture: 1, notes });
   }
 
-  fetchOrder = (id: string) => this.rz<RzOrder>(`/orders/${id}`);
-  orderPayments = (id: string) => this.rz<{ items: RzPayment[] }>(`/orders/${id}/payments`);
+  fetchOrder = (id: string) => this.rz<RzOrder>(`/orders/${encodeURIComponent(id)}`);
+  /** Null = Razorpay doesn't know it. */
+  findOrder = (id: string) => this.fetchOrder(id).catch((e) => { if (e instanceof NotAtRazorpay) return null; throw e; });
+  /** Every payment made since then, newest first. */
+  async paymentsSince(from: Date): Promise<RzPayment[]> {
+    const all: RzPayment[] = [];
+    for (let skip = 0; ; skip += 100) {
+      const { items } = await this.rz<{ items: RzPayment[] }>(`/payments?count=100&skip=${skip}&from=${Math.floor(from.getTime() / 1000)}`);
+      all.push(...items);
+      if (items.length < 100) return all;
+    }
+  }
+  webhooks = () => this.rz<{ items: RzWebhook[] }>('/webhooks?count=100').then((r) => r.items);
+  orderPayments = (id: string) => this.rz<{ items: RzPayment[] }>(`/orders/${encodeURIComponent(id)}/payments`);
   /** Only needed if a payment stays "authorized" (auto-capture normally does this). */
   capture = (paymentId: string, amountPaise: number) => this.rz<RzPayment>(`/payments/${paymentId}/capture`, 'POST', { amount: amountPaise, currency: 'INR' });
 

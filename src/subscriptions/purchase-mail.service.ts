@@ -3,7 +3,7 @@ import { ClerkService } from '../auth/auth';
 import { InvoiceService } from '../invoices/invoice.service';
 import { ConfigService } from '@nestjs/config';
 import { PlanId } from '@prisma/client';
-import { current, PLANS, price, TRIAL } from '../common/plans';
+import { PLANS, TRIAL } from '../common/plans';
 import { inr, layout, MailService } from '../mail/mail.service';
 import { UsersService } from '../users/users.service';
 import { RazorpayService } from './razorpay.service';
@@ -57,45 +57,43 @@ export class PurchaseMailService {
 
   /** A successful charge. `first` = the purchase itself (vs a renewal). One-time purchases get a GST invoice PDF attached. */
   async receipt(userId: string, sub: Sub, paymentId: string, first: boolean, opts: { kind?: 'purchase' | 'upgrade' | 'trial' } = {}) {
+    // written before: then the invoice was made too, or the purchase is older than invoices
+    if (await this.mail.has(`receipt:${paymentId}`)) return;
     const isTrial = opts.kind === 'trial';
-    const payment = await this.razorpay.payment(paymentId).catch(() => null);
+    // what was really paid goes on the invoice: without an answer from Razorpay there is none yet, and somebody asks again
+    const payment = await this.razorpay.payment(paymentId);
     const to = await this.buyer(userId, payment);
     if (!to) {
       this.log.error(`receipt for ${paymentId}: no email address for buyer ${userId} — receipt not sent`);
       return;
     }
-    const amount = payment?.amount ?? price(current(sub.plan), false).total * 100;
+    const amount = payment.amount;
     const plan = PLANS[sub.plan];
     const oneTime = sub.id.startsWith('order_');
     const invoice = oneTime
-      ? await this.invoices
-          .ensure({
-            userId,
-            orderId: sub.id,
-            paymentId,
-            plan: sub.plan,
-            kind: opts.kind ?? 'purchase',
-            totalPaise: amount,
-            billedName: to.fullName,
-            billedEmail: to.email,
-            billedPhone: to.phone,
-            paymentMethod: payment?.method,
-            validUntil: sub.currentEnd,
-          })
-          .catch((e) => {
-            this.log.error(`invoice for ${sub.id} failed: ${(e as Error).message}`);
-            return null;
-          })
+      ? await this.invoices.ensure({
+          userId,
+          orderId: sub.id,
+          paymentId,
+          plan: sub.plan,
+          kind: opts.kind ?? 'purchase',
+          totalPaise: amount,
+          billedName: to.fullName,
+          billedEmail: to.email,
+          billedPhone: to.phone,
+          paymentMethod: payment.method,
+          validUntil: sub.currentEnd,
+        })
       : null;
     const rows: [string, string][] = [
       ...(invoice ? ([['Invoice no.', invoice.number]] as [string, string][]) : []),
       ['Billed to', to.fullName ? `${to.fullName} (${to.email})` : to.email],
-      ['Amount paid', amount != null ? `${inr(amount)} (incl. 18% GST)` : '—'],
+      ['Amount paid', `${inr(amount)} (incl. 18% GST)`],
       ['Plan', isTrial ? `Trial · one ${TRIAL.minutes}-minute session` : oneTime ? `${plan.name} · 1 year, one-time payment` : `${plan.name} · ${cycle(sub.months)}`],
       ['Payment ID', paymentId],
       [oneTime ? 'Order ID' : 'Subscription ID', sub.id],
-      ...(payment?.method ? ([['Method', payment.method.toUpperCase()]] as [string, string][]) : []),
-      ['Date', fmtDate(payment?.created_at ? new Date(payment.created_at * 1000) : new Date())],
+      ...(payment.method ? ([['Method', payment.method.toUpperCase()]] as [string, string][]) : []),
+      ['Date', fmtDate(payment.created_at ? new Date(payment.created_at * 1000) : new Date())],
       ...(sub.currentEnd ? ([[isTrial ? 'Use by' : oneTime ? 'Access until' : 'Next renewal', fmtDay(sub.currentEnd)]] as [string, string][]) : []),
     ];
     const until = sub.currentEnd ? fmtDay(sub.currentEnd) : null;
@@ -116,7 +114,7 @@ export class PurchaseMailService {
     }
     await this.mail.sendOnce(`receipt:${paymentId}`, {
       to: to.email,
-      subject: first ? `Welcome to Nimbus ${plan.name} — payment received` : `Your Nimbus ${plan.name} renewal receipt — ${amount != null ? inr(amount) : ''}`.trim(),
+      subject: first ? `Welcome to Nimbus ${plan.name} — payment received` : `Your Nimbus ${plan.name} renewal receipt — ${inr(amount)}`,
       html: layout(
         first ? `You're on ${plan.name}` : 'Renewal successful',
         rows,

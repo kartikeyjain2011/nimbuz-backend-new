@@ -1,6 +1,8 @@
 import type { ConfigService } from '@nestjs/config';
-import { describe, expect, it, vi } from 'vitest';
+import { createServer, type AddressInfo, type Server } from 'node:net';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MailService } from './mail.service';
+import { SmtpTransport } from './mail.transport';
 
 type Row = { key: string; to: string; subject: string; html: string; text: string; status: string; attempts: number; nextAttemptAt: Date; lastError: string | null };
 
@@ -15,11 +17,10 @@ function setup(send: () => Promise<void>) {
     (!where.nextAttemptAt || r.nextAttemptAt <= where.nextAttemptAt.lte);
   const prisma = {
     mailLog: {
-      create: vi.fn(async ({ data }: { data: Partial<Row> & { key: string } }) => {
-        if (rows.has(data.key)) throw new Error('P2002');
-        const row = { attempts: 0, nextAttemptAt: new Date(0), lastError: null, status: 'pending', html: '', text: '', to: '', subject: '', ...data } as Row;
-        rows.set(data.key, row);
-        return row;
+      createMany: vi.fn(async ({ data: [data] }: { data: (Partial<Row> & { key: string })[] }) => {
+        if (rows.has(data.key)) return { count: 0 };
+        rows.set(data.key, { attempts: 0, nextAttemptAt: new Date(0), lastError: null, status: 'pending', html: '', text: '', to: '', subject: '', ...data } as Row);
+        return { count: 1 };
       }),
       updateMany: vi.fn(async ({ where, data }: { where: Parameters<typeof matches>[1]; data: Partial<Row> }) => {
         let count = 0;
@@ -48,7 +49,7 @@ function setup(send: () => Promise<void>) {
   const metric = { inc: vi.fn(), set: vi.fn(), startTimer: () => () => 0 };
   const metrics = { mailQueued: metric, mailSent: metric, mailFailed: metric, mailSendSeconds: metric, mailOutboxPending: metric, mailOutboxDead: metric };
   const kafka = { enabled: false, running: false, start: vi.fn(), stop: vi.fn(), publish: vi.fn() };
-  const svc = new MailService(config, prisma as never, kafka as never, metrics as never, null as never);
+  const svc = new MailService(config, prisma as never, kafka as never, metrics as never, null as never, null as never);
   const transport = { name: 'smtp', send: vi.fn(send) };
   (svc as unknown as { transport: typeof transport }).transport = transport;
   return { svc, rows, transport };
@@ -61,6 +62,7 @@ describe('MailService outbox', () => {
     const { svc, rows, transport } = setup(async () => {});
     expect(await svc.sendOnce('receipt:pay_1', mail)).toBe(true);
     expect(await svc.sendOnce('receipt:pay_1', mail)).toBe(false);
+    await svc.drain();
     await svc.deliver('receipt:pay_1'); // e.g. a Kafka redelivery
     expect(transport.send).toHaveBeenCalledTimes(1);
     expect(rows.get('receipt:pay_1')?.status).toBe('sent');
@@ -72,6 +74,7 @@ describe('MailService outbox', () => {
       if (fail) throw new Error('OCI 503');
     });
     await svc.sendOnce('receipt:pay_2', mail);
+    await svc.drain();
     const row = rows.get('receipt:pay_2')!;
     expect(row.status).toBe('pending');
     expect(row.attempts).toBe(1);
@@ -89,12 +92,65 @@ describe('MailService outbox', () => {
       throw new Error('550 sender not approved');
     });
     await svc.sendOnce('receipt:pay_3', mail);
+    await svc.drain();
     const row = rows.get('receipt:pay_3')!;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       row.nextAttemptAt = new Date(0);
       await svc.deliver('receipt:pay_3');
     }
     expect(row.status).toBe('dead');
     expect(row.lastError).toContain('sender not approved');
+  });
+
+  it('whoever asks for a mail does not wait for the mail server, and an outbox that fails is not taken for a duplicate', async () => {
+    let finish = () => {};
+    const { svc, rows, transport } = setup(() => new Promise<void>((r) => (finish = r)));
+    const began = Date.now();
+    expect(await svc.sendOnce('receipt:pay_4', mail)).toBe(true);
+    expect(Date.now() - began).toBeLessThan(100);
+    await vi.waitFor(() => expect(transport.send).toHaveBeenCalledTimes(1));
+    expect(rows.get('receipt:pay_4')?.status).toBe('pending');
+    finish();
+    await svc.drain();
+    expect(rows.get('receipt:pay_4')?.status).toBe('sent');
+    vi.spyOn((svc as unknown as { prisma: { mailLog: { createMany: () => Promise<unknown> } } }).prisma.mailLog, 'createMany').mockRejectedValue(new Error('database gone'));
+    await expect(svc.sendOnce('receipt:pay_5', mail)).rejects.toThrow('database gone');
+  });
+
+  it('a mail the server has is noted as sent, even if the database stumbles over it', async () => {
+    const { svc, rows, transport } = setup(async () => {});
+    const log = (svc as unknown as { prisma: { mailLog: { update: (a: unknown) => Promise<unknown> } } }).prisma.mailLog, real = log.update;
+    let stumbles = 1;
+    log.update = (a) => (stumbles-- > 0 ? Promise.reject(new Error('connection lost')) : real(a));
+    await svc.sendOnce('receipt:pay_6', mail);
+    await svc.drain();
+    expect([rows.get('receipt:pay_6')?.status, transport.send.mock.calls.length]).toEqual(['sent', 1]);
+  });
+});
+
+describe('a mail server that takes forever', () => {
+  const servers: Server[] = [];
+  afterAll(() => servers.forEach((s) => s.close()));
+  /** Listens, says what it is told to say, and then nothing any more. */
+  const silent = async (greeting?: string) => {
+    const seen = { open: 0, closed: 0, heard: '' };
+    const server = createServer((c) => {
+      seen.open++;
+      if (greeting) c.write(greeting);
+      c.on('data', (d) => (seen.heard += d.toString())).on('close', () => seen.closed++).on('error', () => {});
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    return { seen, port: (server.address() as AddressInfo).port };
+  };
+
+  it.each([['doesn\'t greet', undefined], ['stops talking after its greeting', '220 mail.test ready\r\n']])('one that %s: the connection is cut, not left open', async (_, greeting) => {
+    const { seen, port } = await silent(greeting);
+    const t = new SmtpTransport('Nimbus <info@playnimbuz.com>', { host: '127.0.0.1', port, user: 'u', pass: 'p' });
+    const began = Date.now();
+    await expect(t.send({ ...mail, messageId: 'm@x' }, AbortSignal.timeout(300))).rejects.toThrow();
+    expect(Date.now() - began).toBeLessThan(2_000);
+    await vi.waitFor(() => expect(seen).toMatchObject({ open: 1, closed: 1 }));
+    expect(seen.heard).not.toMatch(/MAIL FROM|DATA/);
   });
 });

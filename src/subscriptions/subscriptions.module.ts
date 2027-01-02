@@ -12,11 +12,13 @@ import { ActivityLog } from '../activity/activity-log.service';
 import { CurrentUser, Public, type AuthUser } from '../auth/auth';
 import { activePlan, TRIAL, trialPrice } from '../common/plans';
 import { TurnstileService } from '../common/turnstile.service';
+import { Inbox } from '../outside/inbox.service';
 
 /** The browser's IP: the website forwards it as x-nimbus-client-ip (its own server calls us); else the proxy chain. */
 const clientIp = (req: Request) => (req.headers['x-nimbus-client-ip'] as string | undefined)?.split(',')[0].trim() || req.ip;
 import { PurchaseMailService } from './purchase-mail.service';
-import { RazorpayService, type RzSubscription } from './razorpay.service';
+import { PaymentsComparison } from './payments-comparison.service';
+import { leanMessage, RazorpayService, type RzSubscription } from './razorpay.service';
 import { SubscriptionsService } from './subscriptions.service';
 import { TrialService } from './trial.service';
 
@@ -208,6 +210,7 @@ export class SubscriptionsController {
     private readonly config: ConfigService,
     private readonly invoices: InvoiceService,
     private readonly events: ActivityLog,
+    private readonly inbox: Inbox,
   ) {}
 
   /** Public: yearly prices (with GST) and how many founding spots are left. */
@@ -281,8 +284,12 @@ export class SubscriptionsController {
     return this.subs.cancel(userId);
   }
 
-  /** Razorpay Dashboard → Webhooks → `/webhooks/razorpay`, with subscription.* and payment.* events. */
+  /**
+   * Razorpay Dashboard → Webhooks → `/v1/webhooks/razorpay`, with the events in RZ_EVENTS. Razorpay wants an answer within
+   * 5 seconds and switches a webhook off that fails for a day: so it is only checked and written down here.
+   */
   @Public()
+  @Throttle({ default: { ttl: 60_000, limit: 3000 } }) // many people's messages come from one address
   @Post('webhooks/razorpay')
   @HttpCode(200)
   async webhook(@Req() req: RawBodyRequest<Request>, @Headers('x-razorpay-signature') signature?: string, @Headers('x-razorpay-event-id') eventId?: string) {
@@ -290,15 +297,17 @@ export class SubscriptionsController {
       await this.events.suspicious({ type: 'tamper.bad_signature', userId: null, reason: 'razorpay_webhook' }, req.ip);
       throw new BadRequestException('Invalid signature');
     }
-    const id = eventId ?? `sha256:${createHash('sha256').update(req.rawBody).digest('hex')}`;
-    return this.subs.handleWebhook(id, req.body);
+    const id = eventId?.slice(0, 200) || `sha256:${createHash('sha256').update(req.rawBody).digest('hex')}`;
+    const body = req.body as { event?: string; payload?: Parameters<typeof leanMessage>[0] };
+    const isNew = await this.inbox.receive('razorpay', id, String(body.event), leanMessage(body.payload));
+    return { ok: true, ...(!isNew && { duplicate: true }) };
   }
 }
 
 @Global()
 @Module({
   controllers: [SubscriptionsController, WaitlistController, TrialController],
-  providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService, TrialService],
+  providers: [SubscriptionsService, RazorpayService, WaitlistService, PurchaseMailService, TrialService, PaymentsComparison],
   exports: [SubscriptionsService, TrialService],
 })
 export class SubscriptionsModule {}

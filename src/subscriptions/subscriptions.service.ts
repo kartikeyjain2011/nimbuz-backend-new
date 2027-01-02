@@ -5,13 +5,17 @@ import { ClerkService } from '../auth/auth';
 import { isAdmin } from '../common/admin.guard';
 import { ACTIVE_PLANS, activePlan, FOUNDING_LIMIT, GST_RATE, isActivePlan, PLANS, price, tier, type Months } from '../common/plans';
 import { PrismaService } from '../prisma/prisma.service';
-import { UsersService } from '../users/users.service';
+import { type Letter } from '../outside/inbox.service';
+import { tail } from '../outside/service-checks';
+import { within } from '../outside/within';
+import { planMark } from '../users/marks';
+import { AccountGone, UsersService } from '../users/users.service';
 import { WaitlistService } from '../waitlist/waitlist.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { RedisService } from '../redis/redis.service';
 import { TrialService } from './trial.service';
 import { PurchaseMailService } from './purchase-mail.service';
-import { RazorpayService, type RzOrder, type RzPayment, type RzSubscription } from './razorpay.service';
+import { NotAtRazorpay, RazorpayService, type RzMessage, type RzOrder, type RzPayment, type RzSubscription } from './razorpay.service';
 
 const PRICING_CACHE_KEY = 'nimbus:pricing';
 
@@ -38,18 +42,9 @@ export class SubscriptionsService {
     private readonly events: ActivityLog,
   ) {}
 
-  /** Mirror to Clerk publicMetadata so the website can gate play without calling the API. */
-  private async mirror(userId: string, sub: Subscription | null) {
-    const subscription = sub && {
-      subscriptionId: sub.razorpaySubscriptionId,
-      plan: sub.plan,
-      months: sub.months,
-      status: sub.status,
-      currentEnd: sub.currentEnd ? Math.floor(sub.currentEnd.getTime() / 1000) : undefined,
-      pendingPlan: sub.pendingPlan ?? undefined,
-      cancelAtEnd: sub.cancelAtEnd,
-    };
-    await this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { subscription } }).catch((e) => this.log.warn(`Clerk mirror failed: ${e.message}`));
+  /** Copy to Clerk's publicMetadata, where the website looks. If Clerk doesn't answer, ClerkMessages.compare makes up for it. */
+  private async mirror(userId: string, sub: Subscription) {
+    await within(8_000, this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { subscription: planMark(sub) } }), 'no answer from Clerk').catch((e) => this.log.warn(`Clerk mirror failed: ${(e as Error).message}`));
   }
 
   private async save(userId: string, data: Omit<Prisma.SubscriptionUncheckedCreateInput, 'userId'>, events: NewActivity[] = []) {
@@ -170,9 +165,13 @@ export class SubscriptionsService {
       throw new BadRequestException('Payment verification failed');
     }
     // from here on the customer has paid: if Razorpay can't confirm it now, they must not think it failed and pay again
-    const [order, paid] = await Promise.all([this.razorpay.fetchOrder(orderId), this.razorpay.payment(paymentId)]).catch(() => {
+    const later = (e: Error) => {
+      this.log.error(`${orderId} is paid, but couldn't be booked yet: ${e.message}`);
       void this.recheckOrder(userId, orderId, paymentId);
-      throw new ServiceUnavailableException({ code: 'PAYMENT_CONFIRMING', message: "Your payment went through, but it isn't confirmed yet. Please don't pay again: we'll activate it and email you as soon as it is." });
+      return new ServiceUnavailableException({ code: 'PAYMENT_CONFIRMING', message: "Your payment went through, but it isn't confirmed yet. Please don't pay again: we'll activate it and email you as soon as it is." });
+    };
+    const [order, paid] = await Promise.all([this.razorpay.fetchOrder(orderId), this.razorpay.payment(paymentId)]).catch((e: Error) => {
+      throw later(e);
     });
     if (order.notes?.userId !== userId) throw new ForbiddenException('This payment does not belong to this account');
     let payment = paid;
@@ -187,7 +186,9 @@ export class SubscriptionsService {
       void this.recheckOrder(userId, orderId, paymentId);
       throw new BadRequestException("Your bank hasn't confirmed the payment yet — we'll activate your plan and email you as soon as it does");
     }
-    const result = await this.activateOrder(userId, order, paymentId);
+    const { result } = await this.activateOrder(userId, order, paymentId).catch((e: Error) => {
+      throw later(e);
+    });
     return result;
   }
 
@@ -213,52 +214,123 @@ export class SubscriptionsService {
     this.log.warn(`order ${orderId}: payment ${paymentId} still not captured after 15 minutes`);
   }
 
-  /** Grant (or extend, for upgrades) one year of access for a paid order. Safe to call twice (browser + webhook). */
-  private async activateOrder(userId: string, order: RzOrder, paymentId: string) {
-    if (order.notes?.kind === 'trial') return this.trial.activate(userId, order, paymentId); // ₹99 trial pass, not a plan
+  /**
+   * Grant (or extend, for upgrades) one year of access for a paid order. The browser, Razorpay's messages and the regular
+   * comparison can all come with the same payment, at the same time or much later: it counts once. What follows from it
+   * (mails, the waitlist spot) is made up for when it is missing.
+   */
+  private async activateOrder(userId: string, order: RzOrder, paymentId: string): Promise<{ isNew: boolean; result: object; unfinished?: Error }> {
+    if (order.notes?.kind === 'trial') {
+      const { isNew, unfinished, ...result } = await this.trial.activate(userId, order, paymentId); // ₹99 trial pass, not a plan
+      return { isNew, result, unfinished };
+    }
     await this.users.ensure(userId);
     const notes = order.notes ?? {};
     const plan = notes.plan as PlanId;
-    const founding = notes.founding === '1';
-    const previous = await this.current(userId);
+    const used = await this.usedThisMonth(userId);
 
-    let sub = previous;
-    if (previous?.razorpaySubscriptionId !== order.id) {
-      // an old auto-renewing subscription must never charge again once a one-time plan is bought
-      if (previous && !isOrder(previous.razorpaySubscriptionId)) await this.razorpay.cancel(previous.razorpaySubscriptionId, false).catch(() => {});
-      const upgrade = notes.kind === 'upgrade' && previous?.currentEnd && previous.currentEnd > new Date();
+    const { sub, before, isNew } = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`; // one after the other
+      const before = await tx.subscription.findUnique({ where: { userId } });
+      if (before?.razorpaySubscriptionId === order.id) return { sub: before, before, isNew: false };
+      const upgrade = notes.kind === 'upgrade' && before?.currentEnd && before.currentEnd > new Date();
       const now = new Date();
-      const currentEnd = upgrade ? previous.currentEnd : new Date(now.getTime() + ACCESS_DAYS * 86_400_000);
-      const paid = { type: upgrade ? 'subscription.upgraded' : previous?.currentEnd ? 'subscription.renewed' : 'subscription.charged', paymentId, plan, currentEnd, amountPaise: order.amount_paid || order.amount } as const;
-      sub = await this.save(
-        userId,
-        {
-          razorpaySubscriptionId: order.id,
-          plan,
-          months: 12,
-          status: 'active',
-          currentStart: upgrade ? previous.currentStart : now,
-          currentEnd,
-          pendingPlan: null,
-          cancelAtEnd: true, // one-time: nothing renews
-          founding: upgrade ? previous.founding : founding,
-        },
-        [await this.paid(userId, paid)],
-      );
+      const currentEnd = upgrade ? before.currentEnd : new Date(now.getTime() + ACCESS_DAYS * 86_400_000);
+      const type = upgrade ? 'subscription.upgraded' : before?.currentEnd ? 'subscription.renewed' : 'subscription.charged';
+      // a payment is in the log once. If it is there already, something newer has taken this plan's place since: leave that alone
+      const first = await this.events.add(tx, [this.paid(userId, { type, paymentId, plan, currentEnd, amountPaise: order.amount_paid || order.amount, usedSeconds: used })]);
+      if (!first) return { sub: before, before, isNew: false };
+      const data = {
+        razorpaySubscriptionId: order.id,
+        plan,
+        months: 12,
+        status: 'active',
+        currentStart: upgrade ? before.currentStart : now,
+        currentEnd,
+        pendingPlan: null,
+        cancelAtEnd: true, // one-time: nothing renews
+        founding: upgrade ? before.founding : notes.founding === '1',
+      };
+      // an upgrade keeps the same waitlist spot, now on the higher plan
+      if (upgrade) await tx.waitlistEntry.updateMany({ where: { userId, status: { in: ['reserved', 'approved'] } }, data: { plan } });
+      return { sub: await tx.subscription.upsert({ where: { userId }, create: { userId, ...data }, update: data }), before, isNew: true };
+    });
+    if (isNew && sub) {
+      // an old auto-renewing subscription must never charge again once a one-time plan is bought
+      if (before && !isOrder(before.razorpaySubscriptionId)) await this.razorpay.cancel(before.razorpaySubscriptionId, false).catch((e) => this.log.error(`${before.razorpaySubscriptionId} still renews by itself: ${(e as Error).message}`));
+      await this.mirror(userId, sub);
       this.metrics.payments.inc({ outcome: 'charged', plan });
       await this.redis.del(PRICING_CACHE_KEY); // a founding spot may just have been used
-      // an upgrade keeps the same waitlist spot, now on the higher plan
-      if (upgrade) await this.prisma.waitlistEntry.updateMany({ where: { userId, status: { in: ['reserved', 'approved'] } }, data: { plan } });
       this.log.log(`one-time ${notes.kind ?? 'purchase'} ${order.id}: ${plan} for ${userId} until ${sub.currentEnd?.toISOString()}`);
     }
+    if (!sub || sub.razorpaySubscriptionId !== order.id) return { isNew, result: { ...sub, waitlist: null } };
 
-    // receipt (with the GST invoice PDF) first: it claims the receipt key, so the waitlist only adds its confirmation
-    await this.mails
-      .receipt(userId, this.mailSub(sub!), paymentId, true, { kind: notes.kind === 'upgrade' ? 'upgrade' : 'purchase' })
-      .catch((e) => this.log.error(`receipt mail for ${order.id}: ${(e as Error).message}`));
-    const asRemote = { id: order.id, plan_id: '', status: 'active', notes } as RzSubscription;
-    const waitlist = notes.waitlist === '1' ? await this.waitlist.reserve(userId, asRemote, paymentId) : null;
-    return { ...sub!, waitlist };
+    try {
+      // receipt (with the GST invoice PDF) first: it claims the receipt key, so the waitlist only adds its confirmation
+      await this.mails.receipt(userId, this.mailSub(sub), paymentId, true, { kind: notes.kind === 'upgrade' ? 'upgrade' : 'purchase' });
+      const asRemote = { id: order.id, plan_id: '', status: 'active', notes } as RzSubscription;
+      const waitlist = notes.waitlist === '1' ? await this.waitlist.reserve(userId, asRemote, paymentId) : null;
+      return { isNew, result: { ...sub, waitlist } };
+    } catch (e) {
+      // the plan is theirs; whoever asked decides whether somebody has to come back for the rest
+      this.log.error(`${order.id} is booked, but not everything that follows: ${(e as Error).message}`);
+      return { isNew, result: { ...sub, waitlist: null }, unfinished: e as Error };
+    }
+  }
+
+  /**
+   * Bring our books in line with what Razorpay says about an order right now. Called for every message about it and by the
+   * regular comparison (PaymentsComparison), as often as they like. `failedId`: the payment a message said has failed.
+   */
+  async settle(orderId: string, failedId?: string): Promise<string> {
+    const order = await this.razorpay.findOrder(orderId);
+    if (!order) return 'an order Razorpay does not know: nothing done';
+    const userId = order.notes?.userId, plan = order.notes?.plan as PlanId | undefined;
+    if (!userId || !plan || !(plan in PLANS)) return 'an order that was not made here: nothing done';
+    const { items } = await this.razorpay.orderPayments(order.id);
+    const owner = await this.users.ensure(userId).then(() => userId, (e) => {
+      if (e instanceof AccountGone) return null;
+      throw e;
+    });
+    await this.listPayments(owner, order.id, items);
+
+    let paid = items.find((p) => p.status === 'captured');
+    // the bank said yes, but the money wasn't fetched (Razorpay normally does that by itself within a minute)
+    const held = owner && !paid && items.find((p) => p.status === 'authorized' && Date.now() / 1000 - (p.created_at ?? 0) > 5 * 60);
+    if (held) {
+      const p = await this.razorpay.capture(held.id, held.amount);
+      await this.listPayments(owner, order.id, [p]);
+      if (p.status === 'captured') paid = p;
+    }
+    if (paid) {
+      if (!owner) throw new Error(`${tail(paid.id)} is paid, but the account ${tail(userId)} is gone: give the money back at Razorpay`);
+      const { isNew, unfinished } = await this.activateOrder(owner, order, paid.id);
+      if (unfinished) throw unfinished;
+      return isNew ? `paid: ${plan} given` : 'paid, was booked already';
+    }
+
+    const lost = items.find((p) => p.id === failedId && p.status === 'failed');
+    if (!lost || !owner) return 'not paid: nothing to do';
+    const reason = lost.error_description ?? 'Payment failed';
+    await this.notPaid(owner, plan, reason, lost.id);
+    // hours later nobody needs to be told any more
+    if (Date.now() / 1000 - (lost.created_at ?? 0) > 6 * 3600) return 'payment failed long ago: noted';
+    if (order.notes?.waitlist === '1') await this.waitlist.fail(owner, { reason, plan, months: 12, subscriptionId: order.id, paymentId: lost.id });
+    await this.mails.failed(owner, { plan, months: 12, reason, subscriptionId: order.id, paymentId: lost.id });
+    return 'payment failed: noted, mail queued';
+  }
+
+  /** The payments of an order as Razorpay has them. This is the customer's list of payments; it gives nobody a plan. */
+  async listPayments(userId: string | null, orderId: string, payments: RzPayment[]) {
+    if (userId && !(await this.prisma.user.count({ where: { id: userId } }))) userId = null; // the account is gone, the money still has to add up
+    for (const p of payments) {
+      const state = { status: p.status, method: p.method ?? null };
+      await this.prisma.payment.upsert({
+        where: { id: p.id },
+        create: { id: p.id, userId, razorpaySubscriptionId: orderId, amount: p.amount, currency: p.currency, ...state, ...(p.created_at && { createdAt: new Date(p.created_at * 1000) }) },
+        update: state,
+      });
+    }
   }
 
   /** Legacy: auto-renewing Razorpay subscriptions bought before plans became one-time. */
@@ -350,128 +422,74 @@ export class SubscriptionsService {
     return saved;
   }
 
-  /** Razorpay webhooks: subscription.* lifecycle + payment.captured / failed. Idempotent by event id. */
-  async handleWebhook(eventId: string, body: { event: string; payload: Record<string, { entity: Record<string, unknown> }> }) {
-    try {
-      await this.prisma.webhookEvent.create({ data: { id: eventId, event: body.event, payload: body as unknown as Prisma.InputJsonValue } });
-    } catch (e) {
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        this.metrics.webhooks.inc({ event: body.event, result: 'duplicate' });
-        return { duplicate: true };
-      }
-      throw e;
-    }
-    try {
-      const result = await this.applyWebhook(body);
-      this.metrics.webhooks.inc({ event: body.event, result: 'ok' });
-      return result;
-    } catch (e) {
-      this.metrics.webhooks.inc({ event: body.event, result: 'error' });
-      // forget the event so Razorpay's retry gets processed instead of being skipped as a duplicate
-      await this.prisma.webhookEvent.delete({ where: { id: eventId } }).catch(() => {});
-      throw e;
-    }
+  /** A message from Razorpay, already checked and written down (Inbox). It can be late, double or out of order: it only says where to look. */
+  async message({ event, payload }: Pick<Letter, 'event' | 'payload'>): Promise<string> {
+    const { subscription, payment, order } = payload as RzMessage;
+    if (subscription?.id) return this.renewal(event, subscription.id, payment?.id);
+    const orderId = order?.id ?? payment?.order_id;
+    return orderId ? this.settle(orderId, event === 'payment.failed' ? payment?.id : undefined) : 'not about an order: nothing done';
   }
 
-  private async applyWebhook(body: { event: string; payload: Record<string, { entity: Record<string, unknown> }> }) {
-    // one-time purchases: order.paid grants the year (if the browser didn't already), payment.failed mails the customer
-    const orderPayment = body.payload.payment?.entity as RzPayment | undefined;
-    const orderEntity = body.payload.order?.entity as RzOrder | undefined;
-    const orderId = orderEntity?.id ?? orderPayment?.order_id;
-    if (orderId && !body.payload.subscription) {
-      const order = orderEntity ?? (await this.razorpay.fetchOrder(orderId));
-      const userId = order.notes?.userId;
-      if (!userId) return { ok: true, ignored: 'order without userId' };
-      if (orderPayment) {
-        await this.users.ensure(userId).catch(() => {});
-        await this.prisma.payment.upsert({
-          where: { id: orderPayment.id },
-          create: { id: orderPayment.id, userId, razorpaySubscriptionId: order.id, amount: orderPayment.amount, currency: orderPayment.currency, status: orderPayment.status, method: orderPayment.method },
-          update: { status: orderPayment.status },
-        });
-      }
-      if ((body.event === 'order.paid' || body.event === 'payment.captured') && orderPayment?.status === 'captured') {
-        await this.activateOrder(userId, order, orderPayment.id);
-      } else if (body.event === 'payment.failed' && orderPayment) {
-        const reason = orderPayment.error_description ?? 'Payment failed';
-        const plan = order.notes?.plan as PlanId;
-        if (order.notes?.waitlist === '1') await this.waitlist.fail(userId, { reason, plan, months: 12, subscriptionId: order.id, paymentId: orderPayment.id });
-        await this.notPaid(userId, plan, reason, orderPayment.id);
-        await this.mails.failed(userId, { plan, months: 12, reason, subscriptionId: order.id, paymentId: orderPayment.id });
-      }
-      return { ok: true };
-    }
+  /** Legacy: what happens to auto-renewing subscriptions (none has been sold since plans became one-time). */
+  private async renewal(event: string, subscriptionId: string, paymentId?: string): Promise<string> {
+    const remote = await this.razorpay.fetch(subscriptionId).catch((e) => {
+      if (e instanceof NotAtRazorpay) return null;
+      throw e;
+    });
+    const userId = remote?.notes?.userId;
+    if (!remote || !userId) return 'a subscription that was not made here: nothing done';
+    const payment: RzPayment | null = paymentId ? await this.razorpay.payment(paymentId) : null;
+    await this.users.ensure(userId);
+    const sub = await this.current(userId);
 
-    const remote = body.payload.subscription?.entity as RzSubscription | undefined;
-    if (remote?.notes?.userId) {
-      const userId = remote.notes.userId;
-      await this.users.ensure(userId).catch(() => {});
-      const sub = await this.current(userId);
-
-      if (body.event === 'subscription.activated' && sub?.razorpaySubscriptionId !== remote.id) {
-        await this.activate(userId, remote);
-      } else if (sub && sub.razorpaySubscriptionId === remote.id) {
-        let plan = sub.plan;
-        let pendingPlan = sub.pendingPlan;
-        if (pendingPlan && isActivePlan(pendingPlan) && remote.plan_id === (await this.razorpay.planId(pendingPlan, false))) {
-          plan = pendingPlan;
-          pendingPlan = null;
-        }
-        // first charge landed after checkout returned: schedule the founding member's year-2 regular price now
-        if (sub.founding && remote.status === 'active' && (remote.paid_count ?? 0) <= 1 && !remote.has_scheduled_changes && isActivePlan(plan)) {
-          await this.razorpay.changePlan(remote.id, plan, false).catch((e) => this.log.error(`founding ${remote.id}: couldn't schedule regular-price renewal: ${(e as Error).message}`));
-        }
-        await this.save(userId, { ...sub, plan, pendingPlan, status: remote.status, currentStart: toDate(remote.current_start) ?? sub.currentStart, currentEnd: toDate(remote.current_end) ?? sub.currentEnd });
+    if (event === 'subscription.activated' && sub?.razorpaySubscriptionId !== remote.id) {
+      // never over a plan that was bought for good
+      if (sub && isOrder(sub.razorpaySubscriptionId) && activePlan(sub)) return 'a one-time plan has taken its place: nothing done';
+      await this.activate(userId, remote);
+    } else if (sub && sub.razorpaySubscriptionId === remote.id) {
+      let plan = sub.plan;
+      let pendingPlan = sub.pendingPlan;
+      if (pendingPlan && isActivePlan(pendingPlan) && remote.plan_id === (await this.razorpay.planId(pendingPlan, false))) {
+        plan = pendingPlan;
+        pendingPlan = null;
       }
+      // first charge landed after checkout returned: schedule the founding member's year-2 regular price now
+      if (sub.founding && remote.status === 'active' && (remote.paid_count ?? 0) <= 1 && !remote.has_scheduled_changes && isActivePlan(plan)) {
+        await this.razorpay.changePlan(remote.id, plan, false).catch((e) => this.log.error(`founding ${remote.id}: couldn't schedule regular-price renewal: ${(e as Error).message}`));
+      }
+      await this.save(userId, { ...sub, plan, pendingPlan, status: remote.status, currentStart: toDate(remote.current_start) ?? sub.currentStart, currentEnd: toDate(remote.current_end) ?? sub.currentEnd });
     }
-
-    const payment = body.payload.payment?.entity as { id: string; amount: number; currency: string; status: string; method?: string; notes?: Record<string, string> } | undefined;
-    const payer = remote?.notes?.userId ?? payment?.notes?.userId;
-    if (payment && payer) {
-      await this.prisma.payment.upsert({
-        where: { id: payment.id },
-        create: { id: payment.id, userId: payer, razorpaySubscriptionId: remote?.id, amount: payment.amount, currency: payment.currency, status: payment.status, method: payment.method },
-        update: { status: payment.status },
-      });
-    }
+    if (payment) await this.listPayments(userId, remote.id, [payment]);
 
     // waitlist: finish reservations the browser couldn't (tab closed, charge landed after checkout returned)
-    if (remote?.notes?.waitlist === '1' && remote.notes.userId) {
-      const userId = remote.notes.userId;
-      const charged = ['subscription.activated', 'subscription.charged'].includes(body.event) && remote.status === 'active';
+    if (remote.notes?.waitlist === '1') {
+      const charged = ['subscription.activated', 'subscription.charged'].includes(event) && remote.status === 'active';
       if (charged) await this.waitlist.reserve(userId, remote, payment?.status === 'captured' ? payment.id : undefined);
-      else if (body.event === 'payment.failed' || body.event === 'subscription.halted') {
-        const reason = (payment as { error_description?: string } | undefined)?.error_description ?? (body.event === 'subscription.halted' ? 'The charge was declined' : 'Payment failed');
-        await this.waitlist.fail(userId, { reason, plan: remote.notes.plan as PlanId, months: Number(remote.notes.months), subscriptionId: remote.id, paymentId: payment?.id });
-      }
+      else if (event === 'subscription.halted') await this.waitlist.fail(userId, { reason: 'The charge was declined', plan: remote.notes.plan as PlanId, months: Number(remote.notes.months), subscriptionId: remote.id, paymentId: payment?.id });
     }
 
     // purchase mails (after the waitlist block: they share keys, so a waitlist purchase isn't mailed twice)
-    if (remote?.notes?.userId) {
-      const userId = remote.notes.userId;
-      const latest = await this.current(userId);
-      const mailSub = latest && latest.razorpaySubscriptionId === remote.id ? this.mailSub(latest) : { id: remote.id, plan: remote.notes.plan as PlanId, months: Number(remote.notes.months), currentEnd: toDate(remote.current_end) };
+    const latest = await this.current(userId);
+    const mailSub = latest && latest.razorpaySubscriptionId === remote.id ? this.mailSub(latest) : { id: remote.id, plan: remote.notes!.plan as PlanId, months: Number(remote.notes!.months), currentEnd: toDate(remote.current_end) };
+    if (event === 'subscription.charged' && payment?.status === 'captured') {
       const renewal = (remote.paid_count ?? 0) > 1;
-      if (body.event === 'subscription.charged' && payment?.status === 'captured') {
-        await this.mails.receipt(userId, mailSub, payment.id, !renewal);
-        await this.events.record([await this.paid(userId, { type: renewal ? 'subscription.renewed' : 'subscription.charged', paymentId: payment.id, plan: mailSub.plan, currentEnd: mailSub.currentEnd, amountPaise: payment.amount })]);
-      } else if (body.event === 'payment.failed') {
-        const reason = (payment as { error_description?: string } | undefined)?.error_description ?? 'Payment failed';
-        await this.notPaid(userId, mailSub.plan, reason, payment?.id ?? remote.id);
-        await this.mails.failed(userId, { plan: mailSub.plan, months: mailSub.months, reason, subscriptionId: remote.id, paymentId: payment?.id, renewal: (remote.paid_count ?? 0) > 0 });
-      } else if (body.event === 'subscription.halted') await this.mails.halted(userId, mailSub);
-    }
-    return { ok: true };
+      await this.mails.receipt(userId, mailSub, payment.id, !renewal);
+      await this.events.record([this.paid(userId, { type: renewal ? 'subscription.renewed' : 'subscription.charged', paymentId: payment.id, plan: mailSub.plan, currentEnd: mailSub.currentEnd, amountPaise: payment.amount, usedSeconds: await this.usedThisMonth(userId) })]);
+    } else if (event === 'subscription.halted') await this.mails.halted(userId, mailSub);
+    return `subscription is ${remote.status} now`;
   }
 
-  /** A captured payment for the log. The payment's id keeps the browser and the webhook from writing it twice. */
-  private async paid(userId: string, p: { type: 'subscription.charged' | 'subscription.renewed' | 'subscription.upgraded'; paymentId: string; plan: PlanId; currentEnd: Date | null; amountPaise: number }): Promise<NewActivity> {
-    const month = await this.prisma.monthlyUsage.findFirst({ where: { userId, periodEnd: { gt: new Date() } } });
+  private async usedThisMonth(userId: string) {
+    return (await this.prisma.monthlyUsage.findFirst({ where: { userId, periodEnd: { gt: new Date() } }, select: { usedSeconds: true } }))?.usedSeconds ?? 0;
+  }
+
+  /** A captured payment for the log. The payment's id keeps the browser, a message and the comparison from writing it twice. */
+  private paid(userId: string, p: { type: 'subscription.charged' | 'subscription.renewed' | 'subscription.upgraded'; paymentId: string; plan: PlanId; currentEnd: Date | null; amountPaise: number; usedSeconds: number }): NewActivity {
     return {
       type: p.type,
       userId,
       sourceId: `pay:${p.paymentId}`,
-      data: { plan: p.plan, amountPaise: p.amountPaise, paidUntil: p.currentEnd?.toISOString() ?? null, usedSecondsThisMonth: month?.usedSeconds ?? 0 },
+      data: { plan: p.plan, amountPaise: p.amountPaise, paidUntil: p.currentEnd?.toISOString() ?? null, usedSecondsThisMonth: p.usedSeconds },
     };
   }
 

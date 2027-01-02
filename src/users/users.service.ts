@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { ClerkService } from '../auth/auth';
 import { RigsService } from '../infra/rigs.service';
+import { tail } from '../outside/service-checks';
 import { PrismaService } from '../prisma/prisma.service';
 import { endEverything } from '../sessions/end-everything';
 import { ActivityLog } from '../activity/activity-log.service';
@@ -20,6 +21,13 @@ type ClerkUserLike = {
   createdAt?: number;
   created_at?: number;
 };
+
+/** Clerk has no such account (any more). */
+export class AccountGone extends NotFoundException {
+  constructor(userId: string) {
+    super(`no account ${tail(userId)}`);
+  }
+}
 
 @Injectable()
 export class UsersService {
@@ -43,25 +51,35 @@ export class UsersService {
     };
   }
 
-  /** The player's row, and the sign-up in the log when it's new. Clerk's notice and their first visit can come at the same time. */
+  /** The player's row, and the sign-up in the log when it's new. Clerk's notice and their first visit can come at the same time. Sends nobody a mail. */
   upsertFromClerk(u: ClerkUserLike) {
-    const data = this.fromClerk(u);
+    const data = this.fromClerk(u), signedUp = u.createdAt ?? u.created_at;
     return this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.user.createMany({ data: [{ id: u.id, ...data }], skipDuplicates: true });
+      // at Clerk an address belongs to one account at a time. A row that still has it is out of date: that account got another
+      // address, or was deleted and this is the same person signing up again. It would keep them out for good
+      if (data.email) await tx.user.updateMany({ where: { email: data.email, id: { not: u.id } }, data: { email: null } });
+      const { count } = await tx.user.createMany({ data: [{ id: u.id, ...data, ...(signedUp && { createdAt: new Date(signedUp) }) }], skipDuplicates: true });
       if (count) {
         await tx.userStats.createMany({ data: [{ userId: u.id }], skipDuplicates: true });
-        const signedUp = u.createdAt ?? u.created_at;
         await this.events.add(tx, [{ type: 'user.created', userId: u.id, sourceId: `user:${u.id}`, data: { signedUpAt: signedUp ? new Date(signedUp).toISOString() : null } }]);
       }
       return tx.user.update({ where: { id: u.id }, data });
     });
   }
 
+  /** Is our row what Clerk says? */
+  isCurrent(u: ClerkUserLike, row: { email: string | null; name: string | null; username: string | null; imageUrl: string | null }) {
+    const now = this.fromClerk(u);
+    return now.email === row.email && now.name === row.name && now.username === row.username && now.imageUrl === row.imageUrl;
+  }
+
   /** Make sure a local row exists for this Clerk user (first API call after sign-up). */
   async ensure(userId: string) {
     const existing = await this.prisma.user.findUnique({ where: { id: userId } });
     if (existing) return existing;
-    return this.upsertFromClerk(await this.clerk.client.users.getUser(userId));
+    const account = await this.clerk.find(userId);
+    if (!account) throw new AccountGone(userId);
+    return this.upsertFromClerk(account);
   }
 
   async me(userId: string) {

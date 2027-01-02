@@ -3,8 +3,10 @@ import { Prisma, TrialPass } from '@prisma/client';
 import { ActivityLog } from '../activity/activity-log.service';
 import { ClerkService } from '../auth/auth';
 import { TRIAL, trialPrice } from '../common/plans';
+import { within } from '../outside/within';
 import { PrismaService } from '../prisma/prisma.service';
 import type { Tx } from '../prisma/sql';
+import { trialMark } from '../users/marks';
 import { UsersService } from '../users/users.service';
 import { PurchaseMailService } from './purchase-mail.service';
 import { RazorpayService, type RzOrder } from './razorpay.service';
@@ -59,8 +61,8 @@ export class TrialService {
   }
 
   /** Paid order → trial pass (once per order, safe for browser verify + webhook) + receipt with GST invoice. */
-  async activate(userId: string, order: RzOrder, paymentId: string) {
-    let pass = await this.prisma.trialPass.findUnique({ where: { orderId: order.id } });
+  async activate(userId: string, order: RzOrder, paymentId: string): Promise<{ trial: TrialPass; isNew: boolean; unfinished?: Error }> {
+    let pass = await this.prisma.trialPass.findUnique({ where: { orderId: order.id } }), isNew = false;
     if (!pass) {
       await this.users.ensure(userId);
       const now = new Date();
@@ -72,6 +74,7 @@ export class TrialService {
           await this.events.add(tx, [{ type: 'trial.bought', userId, trialPassId: bought.id, sourceId: `pay:${paymentId}`, data: { amountPaise: bought.amount, minutes: bought.minutes, usableUntil: bought.expiresAt.toISOString() } }]);
           return bought;
         })
+        .then((bought) => ((isNew = true), bought))
         .catch(async (e) => {
           const theirs = await this.prisma.trialPass.findUnique({ where: { orderId: order.id } });
           if (!theirs) throw e;
@@ -79,11 +82,14 @@ export class TrialService {
         });
       this.log.log(`trial pass ${pass.id} for ${userId} (order ${order.id})`);
     }
-    await this.mirror(userId, pass);
-    await this.mails
-      .receipt(userId, { id: order.id, plan: 'trial', months: 0, currentEnd: pass.expiresAt }, paymentId, true, { kind: 'trial' })
-      .catch((e) => this.log.error(`trial receipt ${order.id}: ${(e as Error).message}`));
-    return { trial: pass };
+    if (isNew) await this.mirror(userId, pass);
+    try {
+      await this.mails.receipt(userId, { id: order.id, plan: 'trial', months: 0, currentEnd: pass.expiresAt }, paymentId, true, { kind: 'trial' });
+      return { trial: pass, isNew };
+    } catch (e) {
+      this.log.error(`trial receipt ${order.id}: ${(e as Error).message}`);
+      return { trial: pass, isNew, unfinished: e as Error };
+    }
   }
 
   /* The three steps below are part of the session's own transaction: the pass can't say something else than the session. */
@@ -115,9 +121,7 @@ export class TrialService {
   }
 
   private async copyToClerk(userId: string, pass: TrialPass) {
-    const trial = { status: pass.status, minutes: pass.minutes, expiresAt: Math.floor(pass.expiresAt.getTime() / 1000) };
-    const slow = new Promise<never>((_, no) => setTimeout(() => no(new Error('Clerk did not answer in 8 s')), 8_000).unref());
-    await Promise.race([this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { trial } }), slow]).catch((e: Error & { status?: number }) => {
+    await within(8_000, this.clerk.client.users.updateUserMetadata(userId, { publicMetadata: { trial: trialMark(pass) } }), 'no answer from Clerk').catch((e: Error & { status?: number }) => {
       if (e.status !== 404) throw e; // 404: the account is gone
     });
   }

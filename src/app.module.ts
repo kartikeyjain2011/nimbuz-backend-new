@@ -10,6 +10,7 @@ import { LibraryModule } from './library/library.module';
 import { InvoiceModule } from './invoices/invoice.service';
 import { MailModule } from './mail/mail.service';
 import { MetricsModule } from './metrics/metrics.service';
+import { OutsideModule } from './outside/outside.module';
 import { RedisModule, RedisService, UpstashThrottlerStorage } from './redis/redis.service';
 import { TurnstileModule } from './common/turnstile.service';
 import { PrismaModule, PrismaService } from './prisma/prisma.service';
@@ -48,6 +49,7 @@ class HealthController {
     }),
     PrismaModule,
     MetricsModule,
+    OutsideModule,
     ActivityModule,
     InvoiceModule,
     MailModule,

@@ -9,12 +9,17 @@ type Row = { id: string; position: number; userId: string; status: 'reserved' | 
 function setup() {
   let row: Row | null = null;
   const sent: Mail[] = [];
-  const prisma = {
+  const prisma: Record<string, unknown> = {
+    $transaction: async (work: (tx: unknown) => unknown) => work(prisma),
     waitlistEntry: {
       findUnique: vi.fn(async () => row),
       findUniqueOrThrow: vi.fn(async () => row!),
       count: vi.fn(async () => (row?.status === 'reserved' ? 1 : 0)),
-      create: vi.fn(async ({ data }: { data: Omit<Row, 'id' | 'position' | 'updatedAt'> }) => (row = { ...data, id: 'w1', position: 1, updatedAt: new Date() } as Row)),
+      createMany: vi.fn(async ({ data: [data] }: { data: Omit<Row, 'id' | 'position' | 'updatedAt'>[] }) => {
+        if (row) return { count: 0 };
+        row = { ...data, id: 'w1', position: 1, updatedAt: new Date() } as Row;
+        return { count: 1 };
+      }),
       updateMany: vi.fn(async ({ where, data }: { where: { status: string }; data: Partial<Row> }) => {
         if (row?.status !== where.status) return { count: 0 };
         row = { ...row, ...data } as Row;
@@ -25,14 +30,13 @@ function setup() {
   };
   const users = { ensure: vi.fn(async () => ({ email: 'gamer@example.com', name: 'Asha K' })) };
   const keys = new Set<string>();
-  const mail = {
-    sendOnce: vi.fn(async (key: string, m: Mail) => {
-      if (keys.has(key)) return false;
-      keys.add(key);
-      sent.push(m);
-      return true;
-    }),
+  const once = async (key: string, m: Mail) => {
+    if (keys.has(key)) return false;
+    keys.add(key);
+    sent.push(m);
+    return true;
   };
+  const mail = { sendOnce: vi.fn(once), put: vi.fn((_: unknown, key: string, m: Mail) => once(key, m)), has: vi.fn(async (key: string) => keys.has(key)), drain: vi.fn(async () => {}) };
   const razorpay = { payment: vi.fn(async () => ({ id: 'pay_1', amount: 149900, currency: 'INR', status: 'captured', method: 'upi', created_at: 1_765_000_000 })) };
   const config = { get: () => undefined } as unknown as ConfigService;
   let clerkEmail: string | null = 'buyer.now@example.com';
