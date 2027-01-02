@@ -1,14 +1,15 @@
 {
   "uid": "nimbus-play",
-  "title": "Nimbus: sessions, queue, FPS, CPU and GPU",
+  "title": "Nimbuz live: every session",
+  "description": "Each session of the live system on its own, for support. Whether everything works is on \"Nimbuz live: is everything working?\"",
   "tags": [
-    "nimbus"
+    "live"
   ],
   "timezone": "Asia/Kolkata",
   "schemaVersion": 39,
-  "refresh": "30s",
+  "refresh": "1m",
   "time": {
-    "from": "now-3h",
+    "from": "now-6h",
     "to": "now"
   },
   "panels": [
@@ -40,7 +41,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "count(max by (session_id) (nimbus_play_session_info{environment=\"$environment\",status=~\"starting|running\"})) or vector(0)",
+          "expr": "count(max by (session_id) (nimbus_play_session_info{environment=\"production\",status=~\"starting|running\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -89,7 +90,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "count(max by (queue_id) (nimbus_queue_wait_seconds{environment=\"$environment\",status=\"waiting\"})) or vector(0)",
+          "expr": "count(max by (queue_id) (nimbus_queue_wait_seconds{environment=\"production\",status=\"waiting\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -138,7 +139,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (region, status) (nimbus_rigs{environment=\"$environment\",status=\"free\"})) or vector(0)",
+          "expr": "sum(max by (region, status) (nimbus_rigs{environment=\"production\",status=\"free\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -187,7 +188,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (type) (nimbus_events_today{environment=\"$environment\",type=~\"user.created\"})) or vector(0)",
+          "expr": "sum(max by (type) (nimbus_events_today{environment=\"production\",type=~\"user.created\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -236,7 +237,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (type) (nimbus_events_today{environment=\"$environment\",type=~\"auth.login\"})) or vector(0)",
+          "expr": "sum(max by (type) (nimbus_events_today{environment=\"production\",type=~\"auth.login\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -285,7 +286,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (type) (nimbus_events_today{environment=\"$environment\",type=~\"session.created\"})) or vector(0)",
+          "expr": "sum(max by (type) (nimbus_events_today{environment=\"production\",type=~\"session.created\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -334,7 +335,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (type) (nimbus_events_today{environment=\"$environment\",type=~\"crash[.].*\"})) or vector(0)",
+          "expr": "sum(max by (type) (nimbus_events_today{environment=\"production\",type=~\"crash[.].*\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -395,7 +396,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum(max by (type) (nimbus_events_today{environment=\"$environment\",type=~\"tamper[.].*\"})) or vector(0)",
+          "expr": "sum(max by (type) (nimbus_events_today{environment=\"production\",type=~\"tamper[.].*\"})) or 0 * max(nimbus_numbers_read_timestamp_seconds{environment=\"production\"})",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -469,7 +470,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id, game, title, plan, launcher, vm, status, end_reason) (last_over_time(nimbus_play_session_info{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id, game, title, plan, launcher, vm, status, end_reason) (last_over_time(nimbus_play_session_info{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "A",
           "instant": true,
@@ -481,7 +482,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_started_timestamp_seconds{environment=\"$environment\"}[$__range])) * 1000",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_started_timestamp_seconds{environment=\"production\"}[$__range])) * 1000",
           "legendFormat": "__auto",
           "refId": "B",
           "instant": true,
@@ -493,7 +494,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_ended_timestamp_seconds{environment=\"$environment\"}[$__range])) * 1000",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_ended_timestamp_seconds{environment=\"production\"}[$__range])) * 1000",
           "legendFormat": "__auto",
           "refId": "C",
           "instant": true,
@@ -505,7 +506,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_duration_seconds{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_duration_seconds{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "D",
           "instant": true,
@@ -517,7 +518,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_queue_wait_seconds{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_queue_wait_seconds{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "F",
           "instant": true,
@@ -529,7 +530,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_connect_seconds{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_connect_seconds{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "G",
           "instant": true,
@@ -541,7 +542,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_remaining_seconds{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_remaining_seconds{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "H",
           "instant": true,
@@ -553,7 +554,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (last_over_time(nimbus_play_fps{environment=\"$environment\"}[$__range]))",
+          "expr": "max by (session_id) (last_over_time(nimbus_play_fps{environment=\"production\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "I",
           "instant": true,
@@ -736,7 +737,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (nimbus_play_fps{environment=\"$environment\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"$environment\"})",
+          "expr": "max by (session_id) (nimbus_play_fps{environment=\"production\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"production\"})",
           "legendFormat": "{{title}}",
           "refId": "A",
           "instant": false,
@@ -748,7 +749,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (nimbus_play_target_fps{environment=\"$environment\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"$environment\"})",
+          "expr": "max by (session_id) (nimbus_play_target_fps{environment=\"production\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"production\"})",
           "legendFormat": "{{title}} (target)",
           "refId": "B",
           "instant": false,
@@ -802,7 +803,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (nimbus_play_ping_ms{environment=\"$environment\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"$environment\"})",
+          "expr": "max by (session_id) (nimbus_play_ping_ms{environment=\"production\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"production\"})",
           "legendFormat": "{{title}}",
           "refId": "A",
           "instant": false,
@@ -856,7 +857,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (nimbus_play_loss_percent{environment=\"$environment\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"$environment\"})",
+          "expr": "max by (session_id) (nimbus_play_loss_percent{environment=\"production\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"production\"})",
           "legendFormat": "{{title}}",
           "refId": "A",
           "instant": false,
@@ -910,7 +911,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (session_id) (nimbus_play_bitrate_kbps{environment=\"$environment\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"$environment\"})",
+          "expr": "max by (session_id) (nimbus_play_bitrate_kbps{environment=\"production\"}) * on (session_id) group_left (title) max by (session_id, title) (nimbus_play_session_info{environment=\"production\"})",
           "legendFormat": "{{title}}",
           "refId": "A",
           "instant": false,
@@ -953,7 +954,7 @@
       "id": 17,
       "type": "timeseries",
       "title": "What the stream program is set to",
-      "description": "Targets of the encoder, not what the player gets. From the cluster, for every environment",
+      "description": "Targets of the encoder, not what the player gets",
       "datasource": {
         "type": "prometheus",
         "uid": "grafanacloud-prom"
@@ -964,7 +965,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_video_framerate_fps{job=\"rig-stream\"})",
+          "expr": "max by (vm) (nimbus_video_framerate_fps{job=\"rig-stream\",environment=\"production\"})",
           "legendFormat": "{{vm}}: target FPS",
           "refId": "A",
           "instant": false,
@@ -976,7 +977,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_sessions_active{job=\"rig-stream\"})",
+          "expr": "max by (vm) (nimbus_sessions_active{job=\"rig-stream\",environment=\"production\"})",
           "legendFormat": "{{vm}}: viewers connected",
           "refId": "B",
           "instant": false,
@@ -1043,7 +1044,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_rig_cpu_percent{environment=\"$environment\"})",
+          "expr": "max by (vm) (nimbus_rig_cpu_percent{environment=\"production\"})",
           "legendFormat": "{{vm}}",
           "refId": "A",
           "instant": false,
@@ -1055,7 +1056,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sum by (vm) (rate(kubevirt_vmi_cpu_usage_seconds_total[2m]))",
+          "expr": "sum by (vm) (rate(kubevirt_vmi_cpu_usage_seconds_total{environment=\"production\"}[5m]))",
           "legendFormat": "{{vm}}: cores in use (KubeVirt)",
           "refId": "B",
           "instant": false,
@@ -1126,7 +1127,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_rig_gpu_percent{environment=\"$environment\"})",
+          "expr": "max by (vm) (nimbus_rig_gpu_percent{environment=\"production\"}) or max by (vm) (nimbus_card_pc_use_percent{environment=\"production\"})",
           "legendFormat": "{{vm}}: GPU",
           "refId": "A",
           "instant": false,
@@ -1138,7 +1139,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_rig_encoder_percent{environment=\"$environment\"})",
+          "expr": "max by (vm) (nimbus_rig_encoder_percent{environment=\"production\"}) or max by (vm) (nimbus_card_pc_encoder_percent{environment=\"production\"})",
           "legendFormat": "{{vm}}: video encoder",
           "refId": "B",
           "instant": false,
@@ -1192,7 +1193,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_rig_gpu_memory_mib{environment=\"$environment\"})",
+          "expr": "max by (vm) (nimbus_rig_gpu_memory_mib{environment=\"production\"}) or max by (vm) (nimbus_card_pc_memory_mib{environment=\"production\"})",
           "legendFormat": "{{vm}}: used",
           "refId": "A",
           "instant": false,
@@ -1204,7 +1205,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (vm) (nimbus_rig_gpu_memory_total_mib{environment=\"$environment\"})",
+          "expr": "max by (vm) (nimbus_rig_gpu_memory_total_mib{environment=\"production\"})",
           "legendFormat": "{{vm}}: there is",
           "refId": "B",
           "instant": false,
@@ -1271,7 +1272,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "max by (queue_id, game) (nimbus_queue_wait_seconds{environment=\"$environment\"})",
+          "expr": "max by (queue_id, game) (nimbus_queue_wait_seconds{environment=\"production\"})",
           "legendFormat": "{{game}}",
           "refId": "A",
           "instant": false,
@@ -1325,7 +1326,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "expr": "sort_desc(max by (type) (nimbus_events_today{environment=\"$environment\"}))",
+          "expr": "sort_desc(max by (type) (nimbus_events_today{environment=\"production\"}))",
           "legendFormat": "{{type}}",
           "refId": "A",
           "instant": true,
@@ -1361,29 +1362,6 @@
     }
   ],
   "templating": {
-    "list": [
-      {
-        "name": "environment",
-        "label": "Site",
-        "type": "custom",
-        "query": "local,production",
-        "current": {
-          "text": "local",
-          "value": "local"
-        },
-        "options": [
-          {
-            "text": "local",
-            "value": "local",
-            "selected": true
-          },
-          {
-            "text": "production",
-            "value": "production",
-            "selected": false
-          }
-        ]
-      }
-    ]
+    "list": []
   }
 }

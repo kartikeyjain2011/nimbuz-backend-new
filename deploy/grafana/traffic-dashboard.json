@@ -1,8 +1,9 @@
 {
   "uid": "nimbus-traffic",
-  "title": "Nimbus: traffic, peak times and capacity",
+  "title": "Localhost only: traffic, peak times and capacity",
+  "description": "NOT the live system. Its history comes from the database of a developer's Mac (Neon); the live database can't be read from Grafana",
   "tags": [
-    "nimbus"
+    "localhost"
   ],
   "timezone": "Asia/Kolkata",
   "schemaVersion": 39,
@@ -1045,7 +1046,7 @@
         "name": "environment",
         "label": "Site",
         "type": "custom",
-        "query": "local,production",
+        "query": "local",
         "current": {
           "text": "local",
           "value": "local"
@@ -1055,11 +1056,6 @@
             "text": "local",
             "value": "local",
             "selected": true
-          },
-          {
-            "text": "production",
-            "value": "production",
-            "selected": false
           }
         ]
       }

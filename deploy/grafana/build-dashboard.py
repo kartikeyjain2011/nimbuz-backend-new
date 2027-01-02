@@ -20,14 +20,14 @@ def row(title):
     global y
     panels.append({"id": len(panels) + 1, "type": "row", "title": title, "collapsed": False, "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}); y += 1
 
-def today(t): return f'sum(max by (type) (nimbus_events_today{{{E},type=~"{t}"}})) or vector(0)'
+def today(t): return f'sum(max by (type) (nimbus_events_today{{{E},type=~"{t}"}})) or 0 * max(nimbus_numbers_read_timestamp_seconds{{{E}}})'
 alarm = {"color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": None}, {"color": "red", "value": 1}]}}
 
 row("Right now")
 for i, (t, e, d, f) in enumerate([
-    ("Playing", f'count(max by (session_id) (nimbus_play_session_info{{{E},status=~"starting|running"}})) or vector(0)', "Sessions that are starting or running", None),
-    ("Waiting in line", f'count(max by (queue_id) (nimbus_queue_wait_seconds{{{E},status="waiting"}})) or vector(0)', "", None),
-    ("Free gaming PCs", f'sum(max by (region, status) (nimbus_rigs{{{E},status="free"}})) or vector(0)', "", None),
+    ("Playing", f'count(max by (session_id) (nimbus_play_session_info{{{E},status=~"starting|running"}})) or 0 * max(nimbus_numbers_read_timestamp_seconds{{{E}}})', "Sessions that are starting or running", None),
+    ("Waiting in line", f'count(max by (queue_id) (nimbus_queue_wait_seconds{{{E},status="waiting"}})) or 0 * max(nimbus_numbers_read_timestamp_seconds{{{E}}})', "", None),
+    ("Free gaming PCs", f'sum(max by (region, status) (nimbus_rigs{{{E},status="free"}})) or 0 * max(nimbus_numbers_read_timestamp_seconds{{{E}}})', "", None),
     ("Sign-ups today", today("user.created"), "Since midnight in India", None),
     ("Logins today", today("auth.login"), "Since midnight in India. Only what Clerk's webhook reported", None),
     ("Sessions today", today("session.created"), "Since midnight in India", None),
@@ -53,20 +53,25 @@ add("timeseries", "Ping", [q(by("nimbus_play_ping_ms"), "{{title}}")], 8, 8, 8, 
 add("timeseries", "Packets lost", [q(by("nimbus_play_loss_percent"), "{{title}}")], 8, 8, 16, "percent")
 y += 8
 add("timeseries", "Bitrate", [q(by("nimbus_play_bitrate_kbps"), "{{title}}")], 12, 7, 0, "Kbits")
-add("timeseries", "What the stream program is set to", [q('max by (vm) (nimbus_video_framerate_fps{job="rig-stream"})', "{{vm}}: target FPS"), q('max by (vm) (nimbus_sessions_active{job="rig-stream"})', "{{vm}}: viewers connected", ref="B")], 12, 7, 12, desc="Targets of the encoder, not what the player gets. From the cluster, for every environment")
+add("timeseries", "What the stream program is set to", [q('max by (vm) (nimbus_video_framerate_fps{job="rig-stream",environment="$environment"})', "{{vm}}: target FPS"), q('max by (vm) (nimbus_sessions_active{job="rig-stream",environment="$environment"})', "{{vm}}: viewers connected", ref="B")], 12, 7, 12, desc="Targets of the encoder, not what the player gets")
 y += 7
 
 row("Gaming PC")
-add("timeseries", "Processor", [q(f'max by (vm) (nimbus_rig_cpu_percent{{{E}}})', "{{vm}}"), q('sum by (vm) (rate(kubevirt_vmi_cpu_usage_seconds_total[2m]))', "{{vm}}: cores in use (KubeVirt)", ref="B")], 8, 8, 0, desc="Percent of all cores. The second line is measured by the cluster and counts whole cores", overrides=[{"matcher": {"id": "byRegexp", "options": "/cores/"}, "properties": [{"id": "unit", "value": "none"}, {"id": "custom.axisPlacement", "value": "right"}]}], unit="percent")
-add("timeseries", "Graphics card", [q(f'max by (vm) (nimbus_rig_gpu_percent{{{E}}})', "{{vm}}: GPU"), q(f'max by (vm) (nimbus_rig_encoder_percent{{{E}}})', "{{vm}}: video encoder", ref="B")], 8, 8, 8, "percent")
-add("timeseries", "Graphics memory", [q(f'max by (vm) (nimbus_rig_gpu_memory_mib{{{E}}})', "{{vm}}: used"), q(f'max by (vm) (nimbus_rig_gpu_memory_total_mib{{{E}}})', "{{vm}}: there is", ref="B")], 8, 8, 16, "mbytes")
+add("timeseries", "Processor", [q(f'max by (vm) (nimbus_rig_cpu_percent{{{E}}})', "{{vm}}"), q('sum by (vm) (rate(kubevirt_vmi_cpu_usage_seconds_total{environment="$environment"}[5m]))', "{{vm}}: cores in use (KubeVirt)", ref="B")], 8, 8, 0, desc="Percent of all cores. The second line is measured by the cluster and counts whole cores", overrides=[{"matcher": {"id": "byRegexp", "options": "/cores/"}, "properties": [{"id": "unit", "value": "none"}, {"id": "custom.axisPlacement", "value": "right"}]}], unit="percent")
+add("timeseries", "Graphics card", [q(f'max by (vm) (nimbus_rig_gpu_percent{{{E}}}) or max by (vm) (nimbus_card_pc_use_percent{{{E}}})', "{{vm}}: GPU"), q(f'max by (vm) (nimbus_rig_encoder_percent{{{E}}}) or max by (vm) (nimbus_card_pc_encoder_percent{{{E}}})', "{{vm}}: video encoder", ref="B")], 8, 8, 8, "percent")
+add("timeseries", "Graphics memory", [q(f'max by (vm) (nimbus_rig_gpu_memory_mib{{{E}}}) or max by (vm) (nimbus_card_pc_memory_mib{{{E}}})', "{{vm}}: used"), q(f'max by (vm) (nimbus_rig_gpu_memory_total_mib{{{E}}})', "{{vm}}: there is", ref="B")], 8, 8, 16, "mbytes")
 y += 8
 
 row("Queue and activity")
 add("timeseries", "Waiting time of everyone in line", [q(f'max by (queue_id, game) (nimbus_queue_wait_seconds{{{E}}})', "{{game}}")], 12, 8, 0, "dtdurations")
 add("bargauge", "Everything that happened today", [q(f'sort_desc(max by (type) (nimbus_events_today{{{E}}}))', "{{type}}", instant=True)], 12, 8, 12, desc="The activity log since midnight in India", options={"displayMode": "basic", "orientation": "horizontal", "reduceOptions": {"calcs": ["lastNotNull"]}})
 
-out = {"uid": "nimbus-play", "title": "Nimbus: sessions, queue, FPS, CPU and GPU", "tags": ["nimbus"], "timezone": "Asia/Kolkata", "schemaVersion": 39, "refresh": "30s", "time": {"from": "now-3h", "to": "now"}, "panels": panels,
-       "templating": {"list": [{"name": "environment", "label": "Site", "type": "custom", "query": "local,production", "current": {"text": "local", "value": "local"}, "options": [{"text": "local", "value": "local", "selected": True}, {"text": "production", "value": "production", "selected": False}]}]}}
-json.dump(out, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.json"), "w"), indent=2, ensure_ascii=False)
-print(len(panels), "panels")
+# One for the live system and one for a developer's Mac, each fixed to its site: with a switch on one dashboard somebody
+# sooner or later takes the numbers of a Mac for those of the players
+HERE = os.path.dirname(os.path.abspath(__file__))
+for uid, title, site, file, about, tags in (
+    ("nimbus-play", "Nimbuz live: every session", "production", "dashboard.json", 'Each session of the live system on its own, for support. Whether everything works is on "Nimbuz live: is everything working?"', ["live"]),
+    ("nimbus-play-local", "Localhost only: every session", "local", "dashboard-local.json", "NOT the live system: what a developer's Mac measures", ["localhost"])):
+    out = {"uid": uid, "title": title, "description": about, "tags": tags, "timezone": "Asia/Kolkata", "schemaVersion": 39, "refresh": "1m", "time": {"from": "now-6h", "to": "now"}, "panels": json.loads(json.dumps(panels).replace("$environment", site)), "templating": {"list": []}}
+    json.dump(out, open(os.path.join(HERE, file), "w"), indent=2, ensure_ascii=False)
+    print(file, len(panels), "panels")

@@ -1,3 +1,4 @@
+# NOT IN USE and never was loaded. The alarms of the live system are in the deployment repository: monitoring/alerts.mjs
 # Prometheus alert rules for Grafana Cloud.
 # Upload: mimirtool rules load deploy/grafana/alerts.yaml --address=<GRAFANA_PROM_URL without /api/prom/push> --id=<GRAFANA_PROM_USER> --key=<token>
 # (or Grafana Cloud → Alerting → Alert rules → Import). Route notifications to email / Slack in Alerting → Contact points.
